@@ -205,8 +205,12 @@ commits are matched to PRs across rebases by (in order):
   1. Change-Id trailer (exact)
   2. patch-id          (exact; survives clean rebase + reorder)
   3. legacy branch name (exact; pre-manifest stacks)
-  4. title + author    (heuristic; catches amends, flagged)
+  4. commit history    (commit SHA or recorded local amend)
+  5. singleton stack   (one commit, one open PR, same stack base)
+  6. title + author    (heuristic; flagged)
 the mapping is persisted as a hidden manifest comment in each PR body.
+sync stops before creating PRs if unmatched open PRs could be lost mappings;
+use link N BRANCH to recover a mapping, or close intentionally dropped PRs.
 `
 
 func main() {
@@ -258,10 +262,11 @@ func main() {
 	}
 
 	opts := prstack.Options{
-		Base:   *baseFlag,
-		Remote: *remoteFlag,
-		Prefix: *prefixFlag,
-		Draft:  draft,
+		Identity: prstack.IdentityMatching,
+		Base:     *baseFlag,
+		Remote:   *remoteFlag,
+		Prefix:   *prefixFlag,
+		Draft:    draft,
 	}
 	_ = *draftFlag // kept for usage; default handled by the library
 

@@ -34,14 +34,15 @@ func itoa(n int) string {
 
 func TestManifestRoundtrip(t *testing.T) {
 	man := Manifest{
-		Stack:    "raggi/foo",
-		Branch:   "raggi/foo-aa11bb22",
-		PR:       7,
-		Slot:     2,
-		Title:    "add c",
-		Author:   "T <t@t>",
-		ChangeID: "I1111111111111111111111111111111111111111",
-		PatchID:  "4f8c91a2d3e0",
+		Stack:     "raggi/foo",
+		Branch:    "raggi/foo-aa11bb22",
+		PR:        7,
+		Slot:      2,
+		Title:     "add c",
+		Author:    "T <t@t>",
+		ChangeID:  "I1111111111111111111111111111111111111111",
+		PatchID:   "4f8c91a2d3e0",
+		CommitSHA: "36c5e3949000000000000000000000000000000000",
 	}
 	got, ok := ParseManifest(man.Serialize())
 	if !ok {
@@ -100,7 +101,7 @@ func TestReconcile(t *testing.T) {
 		},
 	}
 
-	stack := reconcile(commits, prefix, "main", prs)
+	stack := reconcile(commits, prefix, "main", prs, nil)
 
 	if len(stack.Entries) != 3 {
 		t.Fatalf("want 3 entries, got %d", len(stack.Entries))
@@ -148,13 +149,15 @@ func TestReconcileAmendTitleHeuristic(t *testing.T) {
 			Title: "add c", Author: "T <t@t>", PatchID: "old-pid",
 		}),
 	}
-	// Amended commit: same title+author, new patch-id, no change-id.
-	commits := []Commit{{
-		SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Title: "add c",
-		Author: "T <t@t>", PatchID: "new-pid",
-	}}
+	// A larger stack still uses the title heuristic for an amended commit.
+	commits := []Commit{
+		{SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Title: "add c",
+			Author: "T <t@t>", PatchID: "new-pid"},
+		{SHA: "cccccccccccccccccccccccccccccccccccccccc", Title: "add d",
+			Author: "T <t@t>", PatchID: "pid-d"},
+	}
 
-	stack := reconcile(commits, prefix, "main", prs)
+	stack := reconcile(commits, prefix, "main", prs, nil)
 	e := stack.Entries[0]
 	if e.MatchReason != MatchTitle || !e.Flagged || e.PR.Number != 5 || e.Branch != prefix+"-aa11bb22" {
 		t.Fatalf("amend not matched by title heuristic: %#v", e)
@@ -169,12 +172,15 @@ func TestReconcileOrphansAndNew(t *testing.T) {
 			Title: "dropped commit", Author: "T <t@t>", PatchID: "pid-x",
 		}),
 	}
+	closed := prs[prefix+"-gone1234"]
+	closed.PR.State = PRStateClosed
+	prs[prefix+"-gone1234"] = closed
 	commits := []Commit{{
 		SHA: "cccccccccccccccccccccccccccccccccccccccc", Title: "brand new",
 		Author: "T <t@t>", PatchID: "pid-y",
 	}}
 
-	stack := reconcile(commits, prefix, "main", prs)
+	stack := reconcile(commits, prefix, "main", prs, nil)
 	e := stack.Entries[0]
 	if e.MatchReason != MatchNew || e.PR.Number != 0 {
 		t.Fatalf("unmatched commit should be new: %#v", e)

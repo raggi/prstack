@@ -10,6 +10,9 @@ import (
 // Checkout creates entry n's local branch if needed (at the entry's
 // commit) and runs `git checkout` on it, inheriting the terminal.
 func (s *Stack) Checkout(n int) error {
+	if err := s.validateIdentity(); err != nil {
+		return err
+	}
 	entry, err := s.Entry(n)
 	if err != nil {
 		return err
@@ -44,13 +47,19 @@ func (s *Stack) Open(n int) error {
 // ── link ──────────────────────────────────────────────────────────────────────
 
 // Link manually binds entry n to an existing stack branch/PR and persists
-// the binding by writing the entry's hints (change-id, patch-id, title,
-// author) into that PR's manifest, so future Loads match it exactly.
+// the binding by writing the entry's commit SHA, change-id, patch-id, title,
+// and author into that PR's manifest for subsequent matching.
 //
 // Use it when reconciliation guesses wrong — e.g. after a commit was
 // rewritten so heavily that neither patch-id nor title matches — or to
-// adopt an orphaned PR.
+// adopt an orphaned PR. Link requires [IdentityMatching] mode.
 func (s *Stack) Link(n int, branch string) error {
+	if err := s.validateIdentity(); err != nil {
+		return err
+	}
+	if s.identity != IdentityMatching {
+		return fmt.Errorf("Link requires IdentityMatching mode; IdentityChangeID binds PRs by Change-Id")
+	}
 	entry, err := s.Entry(n)
 	if err != nil {
 		return err
@@ -80,24 +89,40 @@ func (s *Stack) Link(n int, branch string) error {
 	}
 
 	man := Manifest{
-		Stack:    s.Prefix,
-		Branch:   branch,
-		PR:       rec.PR.Number,
-		Slot:     entry.Idx,
-		Title:    entry.Commit.Title,
-		Author:   entry.Commit.Author,
-		ChangeID: entry.Commit.ChangeID,
-		PatchID:  entry.Commit.PatchID,
+		Stack:     s.Prefix,
+		Branch:    branch,
+		PR:        rec.PR.Number,
+		Slot:      entry.Idx,
+		Title:     entry.Commit.Title,
+		Author:    entry.Commit.Author,
+		ChangeID:  entry.Commit.ChangeID,
+		PatchID:   entry.Commit.PatchID,
+		CommitSHA: entry.Commit.SHA,
 	}
 	body := joinBodyManifest(StripManifest(rec.PR.Body), man.Serialize())
 	if err := ghEditPR(repo, rec.PR.Number, entry.Commit.Title, body, ""); err != nil {
 		return fmt.Errorf("gh pr edit: %w", err)
 	}
 
-	// Rebind the entry in place so callers see consistent state.
+	// Rebind the entry and keep the chain and orphan list consistent for
+	// library callers that sync this Stack without loading it again.
+	orphans := s.Orphans[:0]
+	for _, orphan := range s.Orphans {
+		if orphan.Branch != branch {
+			orphans = append(orphans, orphan)
+		}
+	}
+	if entry.PR.Number != 0 && entry.PR.Number != rec.PR.Number {
+		orphans = append(orphans, Orphan{Branch: entry.Branch, PR: entry.PR})
+	}
+	s.Orphans = orphans
 	entry.Branch = branch
 	entry.PR = prInfoFromJSON(rec.PR)
 	entry.MatchReason = "manual"
+	entry.Flagged = false
+	if n < len(s.Entries) {
+		s.Entries[n].BaseBranch = branch
+	}
 	return nil
 }
 
@@ -140,6 +165,9 @@ type CleanReport struct {
 // orphaned branches (commit gone from the stack).  Orphaned branches whose
 // PRs are still open are reported, not deleted.
 func (s *Stack) Clean(o CleanOptions) (*CleanReport, error) {
+	if err := s.validateIdentity(); err != nil {
+		return nil, err
+	}
 	report := &CleanReport{DryRun: o.DryRun}
 	remove := func(branch, ref string) {
 		o.logf("  %s [%s]", branch, ref)

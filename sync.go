@@ -66,13 +66,39 @@ type SyncReport struct {
 // PR, rewriting the hidden manifest so future syncs match exactly.  Each
 // entry's PR base is chained to the branch below it.
 //
+// Sync revalidates commit identities before making any changes. In matching
+// mode it also rejects new entries alongside unmatched open PRs. Use
+// [Stack.Link] to recover a lost mapping, or close dropped PRs.
 // Per-entry failures are recorded in EntryResult.Err and do not abort the
-// run; the returned error is reserved for whole-run failures (which
-// currently only happen before any action).
+// run. The returned error reports failures before any action.
 func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
+	if err := s.validateIdentity(); err != nil {
+		return nil, err
+	}
 	report := &SyncReport{DryRun: o.DryRun, Orphans: s.Orphans}
 	if len(s.Entries) == 0 {
 		return report, nil
+	}
+
+	branches := make(map[string]bool)
+	hasNew := false
+	for _, e := range s.Entries {
+		if branches[e.Branch] {
+			return nil, fmt.Errorf("multiple commits map to branch %s; resolve the branch-name collision before syncing", e.Branch)
+		}
+		branches[e.Branch] = true
+		hasNew = hasNew || e.PR.Number == 0
+	}
+	if hasNew && s.identity == IdentityMatching {
+		var open []string
+		for _, orphan := range s.Orphans {
+			if orphan.PR.State == PRStateOpen || orphan.PR.State == PRStateDraft {
+				open = append(open, fmt.Sprintf("%s (PR #%d)", orphan.Branch, orphan.PR.Number))
+			}
+		}
+		if len(open) > 0 {
+			return nil, fmt.Errorf("refusing to create new PRs while open stack PRs have no matching commit: %s; a rewritten commit may have lost its mapping; use prstack link N BRANCH to reuse a PR, or close dropped PRs before syncing", strings.Join(open, ", "))
+		}
 	}
 
 	repo, err := s.repository()

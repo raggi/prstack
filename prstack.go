@@ -1,19 +1,29 @@
-// Package prstack manages a stack of GitHub pull requests — one commit per
-// PR — without requiring Gerrit-style Change-Id trailers.
+// Package prstack manages a stack of GitHub pull requests with one commit
+// per PR. By default, [Load] requires a valid, unique Change-Id trailer on
+// every commit and matches PRs only by Change-Id identity.
 //
 // A stack is the set of commits between the upstream base and your working
 // branch's head.  Each commit gets its own branch and PR, chained base-to-head.
-// Commits are tracked across rebases/amends/reorders by reconciling them
-// against manifests embedded as hidden HTML comments in each PR body:
+// Set [Options.Identity] to [IdentityMatching] to opt into reconciliation
+// without requiring Change-Ids. This mode uses manifests embedded as hidden
+// HTML comments in PR bodies and applies these matching rules:
 //
 //  1. manifest change-id  (exact — used when the commit has a Change-Id trailer)
 //  2. manifest patch-id   (exact — survives clean rebase and reorder)
 //  3. legacy branch name  (exact — adopts pre-manifest stacks)
-//  4. title + author     (heuristic — catches amends; flagged for review)
+//  4. commit history     (exact SHA or recorded local amend)
+//  5. singleton stack    (one commit and one open PR on the same stack base)
+//  6. title + author     (heuristic; flagged for review)
 //
 // Commit messages are never modified.  Existing stacks built with
 // Change-Id-derived branch names keep working (rule 3), and one Sync call
-// seeds manifests onto every PR so future rebases match exactly.
+// seeds manifests onto every PR for subsequent matching.
+//
+// In matching mode, a one-commit stack reuses its sole open PR on the stack
+// base, even when both the title and patch have changed. Amend history for
+// larger stacks comes from the current worktree's HEAD reflog. If matching
+// remains unresolved, Sync stops before creating PRs alongside unmatched
+// open PRs. Use [Stack.Link] to resolve those mappings explicitly.
 //
 // Typical use:
 //
@@ -36,9 +46,14 @@ import (
 
 // ── options ───────────────────────────────────────────────────────────────────
 
-// Options configures stack resolution.  Empty fields fall back to per-repo
-// git config (`prstack.*`) and then to defaults; see each field.
+// Options configures stack resolution. Repository settings fall back to
+// git config (prstack.*) and then to defaults as documented on each field.
 type Options struct {
+	// Identity selects commit-to-PR reconciliation. The default,
+	// IdentityChangeID, requires Change-Id trailers and uses no patch or
+	// title heuristics. IdentityMatching explicitly enables matching without
+	// Change-Ids. This option is not read from git config.
+	Identity IdentityMode
 	// Base is the upstream base branch.  Empty: `prstack.base`, then "main".
 	Base string
 	// Remote is the git remote to push to.  Empty: `prstack.remote`,
@@ -114,7 +129,7 @@ type StackEntry struct {
 	Branch      string // branch for this commit
 	BaseBranch  string // PR target on GitHub (previous entry's branch, or the stack base)
 	PR          PRInfo // zero value if no PR
-	MatchReason string // change-id | patch-id | branch-name | title | new
+	MatchReason string // change-id | patch-id | branch-name | history | stack | title | new
 	Flagged     bool   // heuristic match — verify before trusting
 }
 
@@ -123,6 +138,8 @@ const (
 	MatchChangeID  = "change-id"   // exact: manifest change-id == commit Change-Id trailer
 	MatchPatchID   = "patch-id"    // exact: manifest patch-id == commit patch-id
 	MatchBranchNam = "branch-name" // exact: legacy Change-Id/SHA-derived branch name
+	MatchHistory   = "history"     // commit SHA or local amend history
+	MatchStack     = "stack"       // sole commit and sole open PR on the stack base
 	MatchTitle     = "title"       // heuristic: title (+author); catches amends
 	MatchNew       = "new"         // no match; Sync mints a fresh branch + PR
 )
@@ -134,15 +151,17 @@ type Orphan struct {
 	PR     PRInfo
 }
 
-// Stack is the reconciled state of one working branch.
+// Stack is the reconciled state of one working branch. It retains the
+// identity mode selected by [Load].
 type Stack struct {
-	Prefix  string // working-branch prefix
-	Base    string // upstream base branch
-	Remote  string // git remote
-	Draft   bool   // whether Sync creates new PRs as drafts
-	Entries []StackEntry
-	Orphans []Orphan
-	repo    string
+	Prefix   string // working-branch prefix
+	Base     string // upstream base branch
+	Remote   string // git remote
+	Draft    bool   // whether Sync creates new PRs as drafts
+	Entries  []StackEntry
+	Orphans  []Orphan
+	repo     string
+	identity IdentityMode
 }
 
 // Entry returns stack entry n (1-indexed, oldest first).
@@ -160,7 +179,13 @@ func (s *Stack) Entry(n int) (*StackEntry, error) {
 // the network once (one `gh pr list`) plus a `git fetch` of the base branch.
 //
 // Load must be called from inside a git repository, on a non-base branch.
+// The default identity mode rejects missing, invalid, or duplicate Change-Ids
+// before querying PRs. Identity errors wrap [ErrMissingChangeID],
+// [ErrInvalidChangeID], or [ErrDuplicateChangeID].
 func Load(opts Options) (*Stack, error) {
+	if err := opts.Identity.validate(); err != nil {
+		return nil, err
+	}
 	branch, err := currentBranch()
 	if err != nil {
 		return nil, err
@@ -196,7 +221,7 @@ func Load(opts Options) (*Stack, error) {
 		return nil, err
 	}
 
-	stack, err := buildStack(commits, prefix, base, repo)
+	stack, err := buildStack(commits, prefix, base, repo, opts.Identity)
 	if err != nil {
 		return nil, err
 	}
@@ -399,90 +424,151 @@ func sortedBranches(prs map[string]prRecord) []string {
 
 // buildStack reconciles local commits against the stack's existing PRs
 // (one gh call) and chains each entry's base to the branch below it.
-func buildStack(commits []Commit, prefix, base, repo string) (*Stack, error) {
+func buildStack(commits []Commit, prefix, base, repo string, mode IdentityMode) (*Stack, error) {
+	if err := validateCommitIdentities(commits, mode); err != nil {
+		return nil, err
+	}
 	prs, err := collectPRs(prefix, repo)
 	if err != nil {
 		return nil, err
 	}
-	stack := reconcile(commits, prefix, base, prs)
+	var stack *Stack
+	if mode == IdentityChangeID {
+		stack, err = reconcileByChangeID(commits, prefix, base, prs)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		stack = reconcile(commits, prefix, base, prs, amendHistory())
+	}
 	stack.repo = repo
 	return stack, nil
 }
 
-// reconcile pairs commits with existing PR manifests.  Matching precedence
-// (order-independent, so reordering the stack is free):
-//
-//  1. manifest change-id == commit Change-Id trailer   (exact)
-//  2. manifest patch-id == commit patch-id            (exact)
-//  3. legacy branch name derived from the commit       (exact — adopts
-//     pre-manifest stacks, incl. Change-Id- and sha-named branches)
-//  4. manifest title == commit title (+ author)       (heuristic —
-//     catches amends, which change the patch-id; flagged for review)
-//
-// Anything unmatched mints a fresh branch (new PR on sync); leftover PRs
-// become orphans.
-func reconcile(commits []Commit, prefix, base string, prs map[string]prRecord) *Stack {
+// reconcile applies each matching rule across the whole stack before trying
+// weaker rules. A match must be unique in both directions. Unmatched commits
+// receive new branch names, and unmatched PRs become orphans. Each rule
+// prefers open PRs over closed or merged matches.
+func reconcile(commits []Commit, prefix, base string, prs map[string]prRecord, history map[string][]string) *Stack {
 	used := map[string]bool{}
-	entries := make([]StackEntry, 0, len(commits))
-
-	for i, commit := range commits {
-		entry := StackEntry{Idx: i + 1, Commit: commit}
-		branch, reason := "", ""
-
-		// 1. exact change-id match (commits carrying Change-Id trailers).
-		if commit.ChangeID != "" {
-			if br, rec, ok := findManifest(prs, used, func(m *Manifest) bool {
-				return m.ChangeID == commit.ChangeID
-			}); ok {
-				branch, reason = br, MatchChangeID
-				entry.PR = prInfoFromJSON(rec.PR)
-			}
-		}
-
-		// 2. exact patch-id match (clean rebase / reorder).
-		if branch == "" && commit.PatchID != "" {
-			if br, rec, ok := findManifest(prs, used, func(m *Manifest) bool {
-				return m.PatchID == commit.PatchID
-			}); ok {
-				branch, reason = br, MatchPatchID
-				entry.PR = prInfoFromJSON(rec.PR)
-			}
-		}
-
-		// 3. legacy branch-name match: PRs created before manifests existed
-		// are named after the commit's Change-Id/short SHA.
-		if branch == "" {
-			br := branchName(prefix, commit)
-			if rec, ok := prs[br]; ok && !used[br] {
-				branch, reason = br, MatchBranchNam
-				entry.PR = prInfoFromJSON(rec.PR)
-			}
-		}
-
-		// 4. title+author heuristic (amends change the patch-id but almost
-		// always keep the title).  Flagged so callers can ask the user.
-		if branch == "" {
-			if br, rec, ok := findManifest(prs, used, func(m *Manifest) bool {
-				return m.Title == commit.Title &&
-					(m.Author == "" || m.Author == commit.Author)
-			}); ok {
-				branch, reason = br, MatchTitle
-				entry.Flagged = true
-				entry.PR = prInfoFromJSON(rec.PR)
-			}
-		}
-
-		if branch == "" {
-			branch = branchName(prefix, commit)
-			reason = MatchNew
-		}
-		used[branch] = true
-
-		entry.Branch = branch
-		entry.MatchReason = reason
-		entries = append(entries, entry)
+	entries := make([]StackEntry, len(commits))
+	prior := make(map[string][]string)
+	for i, c := range commits {
+		entries[i] = StackEntry{Idx: i + 1, Commit: c}
+		prior[c.SHA] = priorCommits(c.SHA, history)
 	}
 
+	openPRs := 0
+	for _, r := range prs {
+		if r.PR.State == PRStateOpen || r.PR.State == PRStateDraft {
+			openPRs++
+		}
+	}
+
+	rules := []struct {
+		reason string
+		match  func(Commit, string, prRecord) bool
+	}{
+		{MatchChangeID, func(c Commit, _ string, r prRecord) bool {
+			return c.ChangeID != "" && r.Man != nil && r.Man.ChangeID == c.ChangeID
+		}},
+		{MatchPatchID, func(c Commit, _ string, r prRecord) bool {
+			return c.PatchID != "" && r.Man != nil && r.Man.PatchID == c.PatchID
+		}},
+		{MatchBranchNam, func(c Commit, br string, _ prRecord) bool {
+			return br == branchName(prefix, c)
+		}},
+		{MatchHistory, func(c Commit, br string, r prRecord) bool {
+			if c.SHA != "" && r.Man != nil && r.Man.CommitSHA == c.SHA {
+				return true
+			}
+			for _, old := range prior[c.SHA] {
+				if r.Man != nil && r.Man.CommitSHA != "" {
+					if r.Man.CommitSHA == old {
+						return true
+					}
+				} else if br == branchName(prefix, Commit{SHA: old}) {
+					// Older manifests have no commit SHA. Their original
+					// SHA-derived branch still identifies the first sync.
+					return true
+				}
+			}
+			return false
+		}},
+		{MatchStack, func(c Commit, br string, r prRecord) bool {
+			if len(commits) != 1 || openPRs != 1 || r.PR.BaseRefName != base ||
+				!strings.HasPrefix(br, prefix+"-") ||
+				(r.PR.State != PRStateOpen && r.PR.State != PRStateDraft) {
+				return false
+			}
+			if r.Man != nil {
+				if r.Man.Stack != "" && r.Man.Stack != prefix {
+					return false
+				}
+				if c.ChangeID != "" && r.Man.ChangeID != "" && c.ChangeID != r.Man.ChangeID {
+					return false
+				}
+			}
+			return true
+		}},
+		{MatchTitle, func(c Commit, _ string, r prRecord) bool {
+			return r.Man != nil && r.Man.Title == c.Title &&
+				(r.Man.Author == "" || r.Man.Author == c.Author)
+		}},
+	}
+	branches := sortedBranches(prs)
+	for _, rule := range rules {
+		candidates := make([][]string, len(entries))
+		counts := make(map[string]int)
+		for i, e := range entries {
+			if e.Branch != "" {
+				continue
+			}
+			var active, inactive []string
+			for _, br := range branches {
+				if used[br] || !rule.match(e.Commit, br, prs[br]) {
+					continue
+				}
+				state := prs[br].PR.State
+				if state == PRStateOpen || state == PRStateDraft {
+					active = append(active, br)
+				} else {
+					inactive = append(inactive, br)
+				}
+			}
+			candidates[i] = active
+			if len(active) == 0 {
+				candidates[i] = inactive
+			}
+			for _, br := range candidates[i] {
+				counts[br]++
+			}
+		}
+		for i, choices := range candidates {
+			if len(choices) != 1 || counts[choices[0]] != 1 {
+				continue
+			}
+			br := choices[0]
+			entries[i].Branch = br
+			entries[i].MatchReason = rule.reason
+			entries[i].Flagged = rule.reason == MatchTitle
+			entries[i].PR = prInfoFromJSON(prs[br].PR)
+			used[br] = true
+		}
+	}
+	for i := range entries {
+		if entries[i].Branch == "" {
+			entries[i].Branch = branchName(prefix, entries[i].Commit)
+			entries[i].MatchReason = MatchNew
+		}
+	}
+
+	stack := stackFromEntries(entries, prefix, base, prs, used)
+	stack.identity = IdentityMatching
+	return stack
+}
+
+func stackFromEntries(entries []StackEntry, prefix, base string, prs map[string]prRecord, used map[string]bool) *Stack {
 	// Chain each entry's PR base to the branch below it.
 	for i := range entries {
 		if i == 0 {
@@ -502,22 +588,4 @@ func reconcile(commits []Commit, prefix, base string, prs map[string]prRecord) *
 	}
 
 	return &Stack{Prefix: prefix, Base: base, Entries: entries, Orphans: orphans}
-}
-
-// findManifest returns the first unused PR record whose manifest satisfies
-// pred, for deterministic matching.
-func findManifest(prs map[string]prRecord, used map[string]bool, pred func(*Manifest) bool) (string, prRecord, bool) {
-	for _, br := range sortedBranches(prs) {
-		if used[br] {
-			continue
-		}
-		rec := prs[br]
-		if rec.Man == nil {
-			continue
-		}
-		if pred(rec.Man) {
-			return br, rec, true
-		}
-	}
-	return "", prRecord{}, false
 }

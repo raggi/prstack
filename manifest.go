@@ -14,14 +14,15 @@ import (
 // comments as invisible, so the PR body looks untouched to humans while
 // prstack can re-read the mapping on any clone.
 type Manifest struct {
-	Stack    string // working-branch prefix this PR belongs to
-	Branch   string
-	PR       int
-	Slot     int // 1-indexed position at last sync (informational)
-	Title    string
-	Author   string
-	ChangeID string // last-known Change-Id trailer, "" if none
-	PatchID  string // last-known patch-id of the commit
+	Stack     string // working-branch prefix this PR belongs to
+	Branch    string
+	PR        int
+	Slot      int // 1-indexed position at last sync (informational)
+	Title     string
+	Author    string
+	ChangeID  string // last-known Change-Id trailer, "" if none
+	PatchID   string // last-known patch-id of the commit
+	CommitSHA string // last-known commit SHA
 }
 
 var manifestBlockRe = regexp.MustCompile(`(?s)<!--\s*prstack v1\s*\n(.*?)-->`)
@@ -54,6 +55,8 @@ func ParseManifest(body string) (*Manifest, bool) {
 			man.ChangeID = v
 		case "patch-id":
 			man.PatchID = v
+		case "commit":
+			man.CommitSHA = v
 		}
 	}
 	return man, true
@@ -81,6 +84,9 @@ func (man Manifest) Serialize() string {
 	}
 	if man.PatchID != "" {
 		fmt.Fprintf(&b, "patch-id: %s\n", man.PatchID)
+	}
+	if man.CommitSHA != "" {
+		fmt.Fprintf(&b, "commit: %s\n", man.CommitSHA)
 	}
 	b.WriteString("-->")
 	return b.String()
@@ -123,14 +129,15 @@ func formatPRBody(entry StackEntry) string {
 // manifestFor builds the manifest to persist for a stack entry.
 func manifestFor(entry *StackEntry, prefix string) Manifest {
 	return Manifest{
-		Stack:    prefix,
-		Branch:   entry.Branch,
-		PR:       entry.PR.Number,
-		Slot:     entry.Idx,
-		Title:    entry.Commit.Title,
-		Author:   entry.Commit.Author,
-		ChangeID: entry.Commit.ChangeID,
-		PatchID:  entry.Commit.PatchID,
+		Stack:     prefix,
+		Branch:    entry.Branch,
+		PR:        entry.PR.Number,
+		Slot:      entry.Idx,
+		Title:     entry.Commit.Title,
+		Author:    entry.Commit.Author,
+		ChangeID:  entry.Commit.ChangeID,
+		PatchID:   entry.Commit.PatchID,
+		CommitSHA: entry.Commit.SHA,
 	}
 }
 

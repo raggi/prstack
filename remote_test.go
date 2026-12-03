@@ -128,7 +128,7 @@ esac
 		{SHA: second, Title: "second", Body: "second body", ChangeID: "I" + strings.Repeat("b", 40)},
 	}
 	const repo = "ghe.example.com/team/project"
-	stack, err := buildStack(commits, "topic", "main", repo)
+	stack, err := buildStack(commits, "topic", "main", repo, IdentityMatching)
 	if err != nil {
 		t.Fatal(err)
 	}
