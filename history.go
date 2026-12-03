@@ -2,16 +2,20 @@ package prstack
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 )
 
 // amendHistory reads old-to-new commit identities from this worktree's HEAD
 // reflog. Missing or expired records leave matching to the other rules.
-func amendHistory() map[string][]string {
+func (runner commandRunner) amendHistory() map[string][]string {
 	history := make(map[string][]string)
-	path, err := gitOutErr("rev-parse", "--git-path", "logs/HEAD")
+	path, err := runner.gitOutErr("rev-parse", "--git-path", "logs/HEAD")
 	if err != nil {
 		return history
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(runner.dir, path)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

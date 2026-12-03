@@ -6,8 +6,8 @@ import (
 	"strings"
 )
 
-func githubRepo(remote string) (string, error) {
-	r := git("remote", "get-url", "--push", remote)
+func (runner commandRunner) githubRepo(remote string) (string, error) {
+	r := runner.git("remote", "get-url", "--push", remote)
 	if r.Code != 0 {
 		return "", fmt.Errorf("remote %q: %s", remote, r.Stderr)
 	}
@@ -49,9 +49,9 @@ func (s *Stack) repository() (string, error) {
 	if s.repo != "" {
 		return s.repo, nil
 	}
-	remote, err := resolveStr(s.Remote, "remote", detectRemote)
+	remote, err := s.commands.resolveStr(s.Remote, "remote", s.commands.detectRemote)
 	if err != nil {
 		return "", err
 	}
-	return githubRepo(remote)
+	return s.commands.githubRepo(remote)
 }

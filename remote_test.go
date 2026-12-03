@@ -50,7 +50,7 @@ func initTestRepo(t *testing.T) {
 
 func testGit(t *testing.T, args ...string) string {
 	t.Helper()
-	r := git(args...)
+	r := (commandRunner{}).git(args...)
 	if r.Code != 0 {
 		t.Fatalf("git %v: %s", args, r.Stderr)
 	}
@@ -62,22 +62,22 @@ func TestGithubRepoSelectedRemote(t *testing.T) {
 	testGit(t, "remote", "add", "origin", "https://github.com/upstream/project.git")
 	testGit(t, "remote", "add", "nosnipe", "git@github.com:fork/project.git")
 
-	got, err := githubRepo("nosnipe")
+	got, err := (commandRunner{}).githubRepo("nosnipe")
 	if err != nil || got != "github.com/fork/project" {
 		t.Fatalf("githubRepo(nosnipe) = %q, %v", got, err)
 	}
 
 	testGit(t, "remote", "set-url", "--push", "nosnipe", "ssh://git@ghe.example.com/team/project.git")
-	got, err = githubRepo("nosnipe")
+	got, err = (commandRunner{}).githubRepo("nosnipe")
 	if err != nil || got != "ghe.example.com/team/project" {
 		t.Fatalf("githubRepo(nosnipe) with pushurl = %q, %v", got, err)
 	}
 
-	if _, err := githubRepo("missing"); err == nil {
+	if _, err := (commandRunner{}).githubRepo("missing"); err == nil {
 		t.Fatal("missing remote: want error")
 	}
 	testGit(t, "remote", "add", "local", "/tmp/project.git")
-	if _, err := githubRepo("local"); err == nil {
+	if _, err := (commandRunner{}).githubRepo("local"); err == nil {
 		t.Fatal("non-GitHub remote: want error")
 	}
 }
@@ -128,7 +128,7 @@ esac
 		{SHA: second, Title: "second", Body: "second body", ChangeID: "I" + strings.Repeat("b", 40)},
 	}
 	const repo = "ghe.example.com/team/project"
-	stack, err := buildStack(commits, "topic", "main", repo, IdentityMatching)
+	stack, err := (commandRunner{}).buildStack(commits, "topic", "main", repo, IdentityMatching)
 	if err != nil {
 		t.Fatal(err)
 	}

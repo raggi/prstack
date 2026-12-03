@@ -35,18 +35,18 @@ func TestReconcileAmendHistory(t *testing.T) {
 			testGit(t, "checkout", "-b", "topic")
 			old := commitFile(t, "adopt unattached interfaces", "first diff\n", false)
 			branch := "topic-" + shortSHA(old)
-			man := &Manifest{Title: "adopt unattached interfaces", PatchID: patchIDOf(old), CommitSHA: old}
+			man := &Manifest{Title: "adopt unattached interfaces", PatchID: (commandRunner{}).patchIDOf(old), CommitSHA: old}
 			if legacy {
 				man.CommitSHA = ""
 			}
 			prs := map[string]prRecord{branch: mkRec(branch, 22480, man)}
 			commitFile(t, "intermediate title", "second diff\n", true)
 			commitFile(t, "reclaim orphaned interfaces", "third diff\n", true)
-			commits, err := commitsSince(base)
+			commits, err := (commandRunner{}).commitsSince(base)
 			if err != nil {
 				t.Fatal(err)
 			}
-			stack := reconcile(commits, "topic", "main", prs, amendHistory())
+			stack := reconcile(commits, "topic", "main", prs, (commandRunner{}).amendHistory())
 			e := stack.Entries[0]
 			if e.PR.Number != 22480 || e.Branch != branch || e.MatchReason != MatchHistory || e.Flagged || len(stack.Orphans) != 0 {
 				t.Fatalf("amended commit lost its PR: %+v, orphans=%+v", e, stack.Orphans)
@@ -54,7 +54,7 @@ func TestReconcileAmendHistory(t *testing.T) {
 			// The working branch still identifies this singleton stack
 			// after all rewrite history has expired.
 			testGit(t, "reflog", "expire", "--expire=now", "--all")
-			stack = reconcile(commits, "topic", "main", prs, amendHistory())
+			stack = reconcile(commits, "topic", "main", prs, (commandRunner{}).amendHistory())
 			if stack.Entries[0].MatchReason != MatchStack || stack.Entries[0].PR.Number != 22480 || len(stack.Orphans) != 0 {
 				t.Fatalf("singleton stack lost its identity without history: %+v", stack)
 			}
@@ -69,7 +69,7 @@ func TestAmendHistoryDoesNotMatchResetReplacement(t *testing.T) {
 	old := commitFile(t, "old change", "old\n", false)
 	testGit(t, "reset", "--hard", base)
 	newSHA := commitFile(t, "replacement", "new\n", false)
-	if got := priorCommits(newSHA, amendHistory()); len(got) != 0 {
+	if got := priorCommits(newSHA, (commandRunner{}).amendHistory()); len(got) != 0 {
 		t.Fatalf("reset/replacement %s unexpectedly linked to %s: %v", newSHA, old, got)
 	}
 }
@@ -86,7 +86,7 @@ func TestAmendHistoryUsesRecordOldSHA(t *testing.T) {
 	if err := os.WriteFile(path, []byte(data), 0644); err != nil {
 		t.Fatal(err)
 	}
-	got := priorCommits(newSHA, amendHistory())
+	got := priorCommits(newSHA, (commandRunner{}).amendHistory())
 	if len(got) != 1 || got[0] != old {
 		t.Fatalf("amend predecessors = %v; want [%s]", got, old)
 	}
@@ -131,11 +131,11 @@ esac
 			commitFile(t, "reclaim orphaned TUN interfaces without recreating them", "new implementation\n", true)
 			testGit(t, "reflog", "expire", "--expire=now", "--all")
 		}
-		commits, err := commitsSince(base)
+		commits, err := (commandRunner{}).commitsSince(base)
 		if err != nil {
 			t.Fatal(err)
 		}
-		stack, err := buildStack(commits, "topic", "main", "github.com/example/ex", IdentityMatching)
+		stack, err := (commandRunner{}).buildStack(commits, "topic", "main", "github.com/example/ex", IdentityMatching)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -188,7 +188,7 @@ esac
 	if newSHA == old {
 		t.Fatal("commit was not amended")
 	}
-	out, err := gitOutErr("--git-dir="+bare, "rev-parse", "refs/heads/"+originalBranch)
+	out, err := (commandRunner{}).gitOutErr("--git-dir="+bare, "rev-parse", "refs/heads/"+originalBranch)
 	if err != nil || out != newSHA {
 		t.Fatalf("original remote branch = %s, %v; want %s", out, err, newSHA)
 	}
@@ -206,7 +206,7 @@ func TestAmendHistoryLinkedWorktree(t *testing.T) {
 	t.Chdir(path)
 	old := commitFile(t, "old title", "old diff\n", false)
 	newSHA := commitFile(t, "new title", "new diff\n", true)
-	prior := priorCommits(newSHA, amendHistory())
+	prior := priorCommits(newSHA, (commandRunner{}).amendHistory())
 	if len(prior) != 1 || prior[0] != old {
 		t.Fatalf("linked worktree lost amend history: %v", prior)
 	}

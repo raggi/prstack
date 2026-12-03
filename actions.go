@@ -17,12 +17,12 @@ func (s *Stack) Checkout(n int) error {
 	if err != nil {
 		return err
 	}
-	if !localBranchExists(entry.Branch) {
-		if _, err := gitOutErr("branch", entry.Branch, entry.Commit.SHA); err != nil {
+	if !s.commands.localBranchExists(entry.Branch) {
+		if _, err := s.commands.gitOutErr("branch", entry.Branch, entry.Commit.SHA); err != nil {
 			return fmt.Errorf("git branch: %w", err)
 		}
 	}
-	return passthrough("git", "checkout", entry.Branch)
+	return s.commands.passthrough("git", "checkout", entry.Branch)
 }
 
 // ── open ──────────────────────────────────────────────────────────────────────
@@ -41,7 +41,7 @@ func (s *Stack) Open(n int) error {
 	if err != nil {
 		return err
 	}
-	return passthrough("gh", "pr", "view", strconv.Itoa(entry.PR.Number), "--repo", repo, "--web")
+	return s.commands.passthrough("gh", "pr", "view", strconv.Itoa(entry.PR.Number), "--repo", repo, "--web")
 }
 
 // ── link ──────────────────────────────────────────────────────────────────────
@@ -76,7 +76,7 @@ func (s *Stack) Link(n int, branch string) error {
 	if err != nil {
 		return err
 	}
-	prs, err := collectPRs(s.Prefix, repo)
+	prs, err := s.commands.collectPRs(s.Prefix, repo)
 	if err != nil {
 		return err
 	}
@@ -100,7 +100,7 @@ func (s *Stack) Link(n int, branch string) error {
 		CommitSHA: entry.Commit.SHA,
 	}
 	body := joinBodyManifest(StripManifest(rec.PR.Body), man.Serialize())
-	if err := ghEditPR(repo, rec.PR.Number, entry.Commit.Title, body, ""); err != nil {
+	if err := s.commands.ghEditPR(repo, rec.PR.Number, entry.Commit.Title, body, ""); err != nil {
 		return fmt.Errorf("gh pr edit: %w", err)
 	}
 
@@ -173,7 +173,7 @@ func (s *Stack) Clean(o CleanOptions) (*CleanReport, error) {
 		o.logf("  %s [%s]", branch, ref)
 		var err error
 		if !o.DryRun {
-			err = deleteStackBranch(s.Remote, branch)
+			err = s.commands.deleteStackBranch(s.Remote, branch)
 		}
 		report.Removed = append(report.Removed, CleanRemoval{Branch: branch, Ref: ref, Err: err})
 	}
@@ -197,14 +197,14 @@ func (s *Stack) Clean(o CleanOptions) (*CleanReport, error) {
 	return report, nil
 }
 
-func deleteStackBranch(remote, branch string) error {
-	if localBranchExists(branch) {
-		if r := git("branch", "-D", branch); r.Code != 0 {
+func (runner commandRunner) deleteStackBranch(remote, branch string) error {
+	if runner.localBranchExists(branch) {
+		if r := runner.git("branch", "-D", branch); r.Code != 0 {
 			return fmt.Errorf("git branch -D: %s", r.Stderr)
 		}
 	}
-	if remoteBranchExists(remote, branch) {
-		if r := git("push", remote, "--delete", branch); r.Code != 0 {
+	if runner.remoteBranchExists(remote, branch) {
+		if r := runner.git("push", remote, "--delete", branch); r.Code != 0 {
 			return fmt.Errorf("git push --delete: %s", r.Stderr)
 		}
 	}

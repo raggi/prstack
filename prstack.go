@@ -27,14 +27,15 @@
 //
 // Typical use:
 //
-//	stack, err := prstack.Load(prstack.Options{Prefix: "raggi/foo"})
+//	stack, err := prstack.Load(prstack.Options{Dir: "/path/to/repo", Prefix: "raggi/foo"})
 //	if err != nil {
 //		return err
 //	}
 //	report, err := stack.Sync(prstack.SyncOptions{})
 //
-// All commands run `git` and `gh` from the current working directory, so
-// call Load from inside the repository you are managing.
+// Commands run git and gh in [Options.Dir]. Load captures the absolute
+// directory, so later Stack operations use the same repository without
+// changing the process working directory.
 package prstack
 
 import (
@@ -49,6 +50,10 @@ import (
 // Options configures stack resolution. Repository settings fall back to
 // git config (prstack.*) and then to defaults as documented on each field.
 type Options struct {
+	// Dir is the directory in which git and gh commands run. Empty uses the
+	// current working directory. Load captures an absolute path for all
+	// subsequent Stack operations. This option is not read from git config.
+	Dir string
 	// Identity selects commit-to-PR reconciliation. The default,
 	// IdentityChangeID, requires Change-Id trailers and uses no patch or
 	// title heuristics. IdentityMatching explicitly enables matching without
@@ -68,11 +73,11 @@ type Options struct {
 }
 
 // resolveStr resolves a flag/config/default string option.
-func resolveStr(flagVal, configKey string, def func() (string, error)) (string, error) {
+func (runner commandRunner) resolveStr(flagVal, configKey string, def func() (string, error)) (string, error) {
 	if flagVal != "" {
 		return flagVal, nil
 	}
-	if v := gitConfig(configKey); v != "" {
+	if v := runner.gitConfig(configKey); v != "" {
 		return v, nil
 	}
 	if def != nil {
@@ -81,11 +86,11 @@ func resolveStr(flagVal, configKey string, def func() (string, error)) (string, 
 	return "", nil
 }
 
-func resolveDraft(flagVal *bool) bool {
+func (runner commandRunner) resolveDraft(flagVal *bool) bool {
 	if flagVal != nil {
 		return *flagVal
 	}
-	if v := gitConfig("draft"); v != "" {
+	if v := runner.gitConfig("draft"); v != "" {
 		return v != "false" && v != "0" && v != "no"
 	}
 	return true
@@ -152,7 +157,7 @@ type Orphan struct {
 }
 
 // Stack is the reconciled state of one working branch. It retains the
-// identity mode selected by [Load].
+// directory and identity mode selected by [Load].
 type Stack struct {
 	Prefix   string // working-branch prefix
 	Base     string // upstream base branch
@@ -162,6 +167,7 @@ type Stack struct {
 	Orphans  []Orphan
 	repo     string
 	identity IdentityMode
+	commands commandRunner
 }
 
 // Entry returns stack entry n (1-indexed, oldest first).
@@ -178,7 +184,7 @@ func (s *Stack) Entry(n int) (*StackEntry, error) {
 // reconciles the local commits against the stack's existing PRs.  It hits
 // the network once (one `gh pr list`) plus a `git fetch` of the base branch.
 //
-// Load must be called from inside a git repository, on a non-base branch.
+// Options.Dir must identify a git working tree checked out to a non-base branch.
 // The default identity mode rejects missing, invalid, or duplicate Change-Ids
 // before querying PRs. Identity errors wrap [ErrMissingChangeID],
 // [ErrInvalidChangeID], or [ErrDuplicateChangeID].
@@ -186,7 +192,11 @@ func Load(opts Options) (*Stack, error) {
 	if err := opts.Identity.validate(); err != nil {
 		return nil, err
 	}
-	branch, err := currentBranch()
+	runner, err := newCommandRunner(opts.Dir)
+	if err != nil {
+		return nil, err
+	}
+	branch, err := runner.currentBranch()
 	if err != nil {
 		return nil, err
 	}
@@ -194,39 +204,39 @@ func Load(opts Options) (*Stack, error) {
 		return nil, fmt.Errorf("on branch %q — checkout a feature branch first", branch)
 	}
 
-	remote, err := resolveStr(opts.Remote, "remote", detectRemote)
+	remote, err := runner.resolveStr(opts.Remote, "remote", runner.detectRemote)
 	if err != nil {
 		return nil, err
 	}
-	base, err := resolveStr(opts.Base, "base", func() (string, error) { return "main", nil })
+	base, err := runner.resolveStr(opts.Base, "base", func() (string, error) { return "main", nil })
 	if err != nil {
 		return nil, err
 	}
-	prefix, err := resolveStr(opts.Prefix, "prefix", func() (string, error) { return branch, nil })
-	if err != nil {
-		return nil, err
-	}
-
-	repo, err := githubRepo(remote)
+	prefix, err := runner.resolveStr(opts.Prefix, "prefix", func() (string, error) { return branch, nil })
 	if err != nil {
 		return nil, err
 	}
 
-	fork, err := findForkSHA(remote, base)
-	if err != nil {
-		return nil, err
-	}
-	commits, err := commitsSince(fork)
+	repo, err := runner.githubRepo(remote)
 	if err != nil {
 		return nil, err
 	}
 
-	stack, err := buildStack(commits, prefix, base, repo, opts.Identity)
+	fork, err := runner.findForkSHA(remote, base)
+	if err != nil {
+		return nil, err
+	}
+	commits, err := runner.commitsSince(fork)
+	if err != nil {
+		return nil, err
+	}
+
+	stack, err := runner.buildStack(commits, prefix, base, repo, opts.Identity)
 	if err != nil {
 		return nil, err
 	}
 	stack.Remote = remote
-	stack.Draft = resolveDraft(opts.Draft)
+	stack.Draft = runner.resolveDraft(opts.Draft)
 	return stack, nil
 }
 
@@ -240,16 +250,19 @@ func isBaseBranch(branch string) bool {
 
 // ── git helpers ───────────────────────────────────────────────────────────────
 
-func currentBranch() (string, error) {
-	out, err := gitOutErr("rev-parse", "--abbrev-ref", "HEAD")
+func (runner commandRunner) currentBranch() (string, error) {
+	out, err := runner.gitOutErr("rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("not a git repository: %w", err)
 	}
 	return out, nil
 }
 
-func detectRemote() (string, error) {
-	out := gitOut("remote")
+func (runner commandRunner) detectRemote() (string, error) {
+	out, err := runner.gitOutErr("remote")
+	if err != nil {
+		return "", err
+	}
 	for _, r := range strings.Split(out, "\n") {
 		if r == "origin" {
 			return "origin", nil
@@ -262,14 +275,14 @@ func detectRemote() (string, error) {
 	return "", fmt.Errorf("no git remotes configured")
 }
 
-func findForkSHA(remote, base string) (string, error) {
+func (runner commandRunner) findForkSHA(remote, base string) (string, error) {
 	// Fetch quietly so we have an up-to-date remote tracking ref.
-	git("fetch", remote, base, "--quiet")
+	runner.git("fetch", remote, base, "--quiet")
 	ref := remote + "/" + base
-	r := git("merge-base", "HEAD", ref)
+	r := runner.git("merge-base", "HEAD", ref)
 	if r.Code != 0 {
 		// Fallback: try without remote prefix (local branch exists).
-		r = git("merge-base", "HEAD", base)
+		r = runner.git("merge-base", "HEAD", base)
 	}
 	if r.Code != 0 {
 		return "", fmt.Errorf("cannot find merge-base between HEAD and %s/%s", remote, base)
@@ -291,12 +304,12 @@ func extractChangeID(msg string) string {
 // itself uses to recognize "the same change" across rebases.  It is stable
 // under reorder and clean rebase, but changes when the commit is amended
 // or conflicts are resolved against a moved base.
-func patchIDOf(sha string) string {
-	d := runCmd("", "git", "diff-tree", "-p", sha)
+func (runner commandRunner) patchIDOf(sha string) string {
+	d := runner.runCmd("", "git", "diff-tree", "-p", sha)
 	if d.Code != 0 || strings.TrimSpace(d.Stdout) == "" {
 		return ""
 	}
-	r := runCmd(d.Stdout, "git", "patch-id", "--stable")
+	r := runner.runCmd(d.Stdout, "git", "patch-id", "--stable")
 	if r.Code != 0 {
 		return ""
 	}
@@ -307,8 +320,8 @@ func patchIDOf(sha string) string {
 	return f[0]
 }
 
-func commitsSince(forkSHA string) ([]Commit, error) {
-	log, err := gitOutErr("log", "--format=%H%x1f%an%x1f%ae%x1f%B%x1e", forkSHA+"..HEAD")
+func (runner commandRunner) commitsSince(forkSHA string) ([]Commit, error) {
+	log, err := runner.gitOutErr("log", "--format=%H%x1f%an%x1f%ae%x1f%B%x1e", forkSHA+"..HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("git log: %w", err)
 	}
@@ -338,7 +351,7 @@ func commitsSince(forkSHA string) ([]Commit, error) {
 			Body:     body,
 			Author:   fmt.Sprintf("%s <%s>", name, email),
 			ChangeID: extractChangeID(msg),
-			PatchID:  patchIDOf(sha),
+			PatchID:  runner.patchIDOf(sha),
 		})
 	}
 	// reverse so index 0 is oldest (closest to base)
@@ -355,13 +368,13 @@ func shortSHA(sha string) string {
 	return sha
 }
 
-func localBranchExists(name string) bool {
-	r := git("show-ref", "--verify", "refs/heads/"+name)
+func (runner commandRunner) localBranchExists(name string) bool {
+	r := runner.git("show-ref", "--verify", "refs/heads/"+name)
 	return r.Code == 0
 }
 
-func remoteBranchExists(remote, name string) bool {
-	r := git("show-ref", "--verify", "refs/remotes/"+remote+"/"+name)
+func (runner commandRunner) remoteBranchExists(remote, name string) bool {
+	r := runner.git("show-ref", "--verify", "refs/remotes/"+remote+"/"+name)
 	return r.Code == 0
 }
 
@@ -381,8 +394,8 @@ func branchName(prefix string, c Commit) string {
 
 // ── git config ────────────────────────────────────────────────────────────────
 
-func gitConfig(key string) string {
-	r := git("config", "--local", "prstack."+key)
+func (runner commandRunner) gitConfig(key string) string {
+	r := runner.git("config", "--local", "prstack."+key)
 	return r.Stdout // empty string if not set
 }
 
@@ -391,13 +404,24 @@ func gitConfig(key string) string {
 // ListPRs returns every PR (any state) whose head branch belongs to the
 // stack with the given prefix, with its manifest parsed if present.  This
 // is the remote half of the stack state; combine with local commits via
-// Load for full reconciliation.
+// Load for full reconciliation. ListPRs uses the current working directory;
+// use [ListPRsIn] to select a different directory.
 func ListPRs(prefix string) ([]PRInfo, error) {
-	repo, err := (&Stack{}).repository()
+	return ListPRsIn("", prefix)
+}
+
+// ListPRsIn lists the stack PRs in dir using that repository's remote
+// configuration. Empty dir uses the current working directory.
+func ListPRsIn(dir, prefix string) ([]PRInfo, error) {
+	runner, err := newCommandRunner(dir)
 	if err != nil {
 		return nil, err
 	}
-	prs, err := collectPRs(prefix, repo)
+	repo, err := (&Stack{commands: runner}).repository()
+	if err != nil {
+		return nil, err
+	}
+	prs, err := runner.collectPRs(prefix, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -424,11 +448,11 @@ func sortedBranches(prs map[string]prRecord) []string {
 
 // buildStack reconciles local commits against the stack's existing PRs
 // (one gh call) and chains each entry's base to the branch below it.
-func buildStack(commits []Commit, prefix, base, repo string, mode IdentityMode) (*Stack, error) {
+func (runner commandRunner) buildStack(commits []Commit, prefix, base, repo string, mode IdentityMode) (*Stack, error) {
 	if err := validateCommitIdentities(commits, mode); err != nil {
 		return nil, err
 	}
-	prs, err := collectPRs(prefix, repo)
+	prs, err := runner.collectPRs(prefix, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -439,9 +463,10 @@ func buildStack(commits []Commit, prefix, base, repo string, mode IdentityMode) 
 			return nil, err
 		}
 	} else {
-		stack = reconcile(commits, prefix, base, prs, amendHistory())
+		stack = reconcile(commits, prefix, base, prs, runner.amendHistory())
 	}
 	stack.repo = repo
+	stack.commands = runner
 	return stack, nil
 }
 

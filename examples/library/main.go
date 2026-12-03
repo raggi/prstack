@@ -1,8 +1,9 @@
 // Example: using prstack as a library in a workflow tool.
 //
-// Run from inside a git repository on a feature branch with `gh`
-// authenticated and a Change-Id trailer on each stack commit. It prints the
-// reconciled stack and dry-runs a sync.
+// Pass a git working tree directory as the first argument, or omit it to
+// use the current directory. The repository must be on a feature branch
+// with a Change-Id trailer on each stack commit and gh authenticated.
+// The example prints the reconciled stack and dry-runs a sync.
 package main
 
 import (
@@ -13,11 +14,18 @@ import (
 )
 
 func main() {
+	dir := "."
+	if len(os.Args) > 1 {
+		dir = os.Args[1]
+	}
 	// Load resolves git config (prstack.base/remote/prefix/draft) and
 	// reconciles local commits against the stack's PRs. IdentityChangeID is
 	// the default and rejects missing or duplicate Change-Ids. Opt into
 	// IdentityMatching separately for evolving no-Change-Id reconciliation.
-	stack, err := prstack.Load(prstack.Options{Identity: prstack.IdentityChangeID})
+	stack, err := prstack.Load(prstack.Options{
+		Dir:      dir,
+		Identity: prstack.IdentityChangeID,
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -58,6 +66,6 @@ func main() {
 	//   stack.Link(n, branch)                 — manual rebinding in IdentityMatching mode
 	//   stack.Clean(prstack.CleanOptions{...}) — delete branches of merged/closed PRs
 	//   stack.Checkout(n) / stack.Open(n)      — interactive commands
-	//   prstack.ListPRs(prefix)                — just the remote stack state
+	//   prstack.ListPRsIn(dir, prefix)         — just the remote stack state
 	//   prstack.ParseManifest(prBody)          — manifest of any PR body
 }

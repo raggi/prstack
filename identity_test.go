@@ -49,7 +49,7 @@ func TestStrictBuildRejectsMissingIDsBeforePRLookup(t *testing.T) {
 	}
 	t.Setenv("PATH", bin)
 	commits := []Commit{{ChangeID: testChangeIDA}, {SHA: "bbbbbbbb", Title: "no trailer"}}
-	if _, err := buildStack(commits, "topic", "main", "github.com/example/ex", IdentityChangeID); !errors.Is(err, ErrMissingChangeID) || !strings.Contains(err.Error(), "commit 2") {
+	if _, err := (commandRunner{}).buildStack(commits, "topic", "main", "github.com/example/ex", IdentityChangeID); !errors.Is(err, ErrMissingChangeID) || !strings.Contains(err.Error(), "commit 2") {
 		t.Fatalf("want missing-ID error identifying commit 2, got %v", err)
 	}
 	if _, err := Load(Options{Identity: IdentityMode(255)}); err == nil {

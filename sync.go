@@ -137,11 +137,11 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 
 		// Push.
 		action := "create"
-		if localBranchExists(entry.Branch) {
+		if s.commands.localBranchExists(entry.Branch) {
 			action = "update"
 		}
 		o.logf("  %sbranch %s (%s) → push %s", dryTag, entry.Branch, action, s.Remote)
-		if err := pushBranch(s.Remote, entry.Branch, entry.Commit.SHA, o.DryRun); err != nil {
+		if err := s.commands.pushBranch(s.Remote, entry.Branch, entry.Commit.SHA, o.DryRun); err != nil {
 			o.logf("  ✗ push failed: %v", err)
 			fail(err)
 			continue
@@ -165,7 +165,7 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 				updates = append(updates, fmt.Sprintf("base → %s", entry.BaseBranch))
 			}
 			if !o.DryRun {
-				if err := ghEditPR(repo, entry.PR.Number, entry.Commit.Title, body, newBase); err != nil {
+				if err := s.commands.ghEditPR(repo, entry.PR.Number, entry.Commit.Title, body, newBase); err != nil {
 					o.logf("  ✗ gh pr edit: %v", err)
 					fail(err)
 					continue
@@ -184,7 +184,7 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 				report.Entries = append(report.Entries, res)
 				continue
 			}
-			num, url, err := ghCreatePR(repo, entry.Branch, entry.BaseBranch,
+			num, url, err := s.commands.ghCreatePR(repo, entry.Branch, entry.BaseBranch,
 				entry.Commit.Title, body, s.Draft)
 			if err != nil {
 				o.logf("  ✗ gh pr create: %v", err)
@@ -216,17 +216,17 @@ func draftNote(draft bool) string {
 }
 
 // pushBranch points the local branch at sha and force-pushes it.
-func pushBranch(remote, branch, sha string, dryRun bool) error {
+func (runner commandRunner) pushBranch(remote, branch, sha string, dryRun bool) error {
 	if dryRun {
 		return nil
 	}
-	if localBranchExists(branch) {
-		r := git("branch", "-f", branch, sha)
+	if runner.localBranchExists(branch) {
+		r := runner.git("branch", "-f", branch, sha)
 		if r.Code != 0 {
 			return fmt.Errorf("branch -f: %s", r.Stderr)
 		}
 	} else {
-		r := git("branch", branch, sha)
+		r := runner.git("branch", branch, sha)
 		if r.Code != 0 {
 			return fmt.Errorf("branch: %s", r.Stderr)
 		}
@@ -234,9 +234,9 @@ func pushBranch(remote, branch, sha string, dryRun bool) error {
 	// Try force-with-lease first; fall back to --force for brand-new branches
 	// where there's no remote tracking ref yet.
 	refspec := branch + ":" + branch
-	r := git("push", remote, refspec, "--force-with-lease")
+	r := runner.git("push", remote, refspec, "--force-with-lease")
 	if r.Code != 0 {
-		r = git("push", remote, refspec, "--force")
+		r = runner.git("push", remote, refspec, "--force")
 		if r.Code != 0 {
 			return fmt.Errorf("push: %s", r.Stderr)
 		}
@@ -246,7 +246,7 @@ func pushBranch(remote, branch, sha string, dryRun bool) error {
 
 var prURLRe = regexp.MustCompile(`/pull/(\d+)`)
 
-func ghCreatePR(repo, branch, base, title, body string, draft bool) (int, string, error) {
+func (runner commandRunner) ghCreatePR(repo, branch, base, title, body string, draft bool) (int, string, error) {
 	args := []string{"gh", "pr", "create",
 		"--repo", repo,
 		"--head", branch,
@@ -257,7 +257,7 @@ func ghCreatePR(repo, branch, base, title, body string, draft bool) (int, string
 	if draft {
 		args = append(args, "--draft")
 	}
-	r := runCmd(body, args...)
+	r := runner.runCmd(body, args...)
 	if r.Code != 0 {
 		return 0, "", fmt.Errorf("%s", r.Stderr)
 	}
@@ -270,7 +270,7 @@ func ghCreatePR(repo, branch, base, title, body string, draft bool) (int, string
 	return num, url, nil
 }
 
-func ghEditPR(repo string, number int, title, body, newBase string) error {
+func (runner commandRunner) ghEditPR(repo string, number int, title, body, newBase string) error {
 	args := []string{"gh", "pr", "edit", strconv.Itoa(number),
 		"--repo", repo,
 		"--title", title,
@@ -279,7 +279,7 @@ func ghEditPR(repo string, number int, title, body, newBase string) error {
 	if newBase != "" {
 		args = append(args, "--base", newBase)
 	}
-	r := runCmd(body, args...)
+	r := runner.runCmd(body, args...)
 	if r.Code != 0 {
 		return fmt.Errorf("%s", r.Stderr)
 	}
