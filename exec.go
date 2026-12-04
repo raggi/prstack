@@ -38,8 +38,15 @@ type runResult struct {
 }
 
 func (runner commandRunner) runCmd(stdin string, args ...string) runResult {
+	return runner.runCmdWithEnv(stdin, nil, args...)
+}
+
+func (runner commandRunner) runCmdWithEnv(stdin string, extraEnv []string, args ...string) runResult {
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Dir = runner.dir
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}

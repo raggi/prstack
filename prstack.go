@@ -70,6 +70,10 @@ type Options struct {
 	// Draft controls whether new PRs are created as drafts.  Nil:
 	// `prstack.draft`, then true.
 	Draft *bool
+	// StripChangeID controls whether Sync rewrites pushed commits in Git's
+	// object store to remove Change-Id trailers without modifying the local
+	// branch or working tree. Nil: `prstack.push.strip-commit-id`, then false.
+	StripChangeID *bool
 }
 
 // resolveStr resolves a flag/config/default string option.
@@ -86,14 +90,29 @@ func (runner commandRunner) resolveStr(flagVal, configKey string, def func() (st
 	return "", nil
 }
 
-func (runner commandRunner) resolveDraft(flagVal *bool) bool {
+func (runner commandRunner) resolveBool(flagVal *bool, configKey string, def bool) bool {
 	if flagVal != nil {
 		return *flagVal
 	}
-	if v := runner.gitConfig("draft"); v != "" {
-		return v != "false" && v != "0" && v != "no"
+	if v := strings.ToLower(strings.TrimSpace(runner.gitConfig(configKey))); v != "" {
+		switch v {
+		case "false", "0", "no", "off":
+			return false
+		case "true", "1", "yes", "on":
+			return true
+		default:
+			return def
+		}
 	}
-	return true
+	return def
+}
+
+func (runner commandRunner) resolveDraft(flagVal *bool) bool {
+	return runner.resolveBool(flagVal, "draft", true)
+}
+
+func (runner commandRunner) resolveStripChangeID(flagVal *bool) bool {
+	return runner.resolveBool(flagVal, "push.strip-commit-id", false)
 }
 
 // ── data types ────────────────────────────────────────────────────────────────
@@ -159,15 +178,22 @@ type Orphan struct {
 // Stack is the reconciled state of one working branch. It retains the
 // directory and identity mode selected by [Load].
 type Stack struct {
-	Prefix   string // working-branch prefix
-	Base     string // upstream base branch
-	Remote   string // git remote
-	Draft    bool   // whether Sync creates new PRs as drafts
-	Entries  []StackEntry
-	Orphans  []Orphan
-	repo     string
-	identity IdentityMode
-	commands commandRunner
+	Prefix        string // working-branch prefix
+	Base          string // upstream base branch
+	Remote        string // git remote
+	Draft         bool   // whether Sync creates new PRs as drafts
+	StripChangeID bool   // whether Sync strips Change-Id trailers from pushed commits
+	Entries       []StackEntry
+	Orphans       []Orphan
+	repo          string
+	forkSHA       string
+	identity      IdentityMode
+	commands      commandRunner
+}
+
+// Repository returns the resolved GitHub repository identifier (host/owner/repo).
+func (s *Stack) Repository() string {
+	return s.repo
 }
 
 // Entry returns stack entry n (1-indexed, oldest first).
@@ -237,6 +263,8 @@ func Load(opts Options) (*Stack, error) {
 	}
 	stack.Remote = remote
 	stack.Draft = runner.resolveDraft(opts.Draft)
+	stack.StripChangeID = runner.resolveStripChangeID(opts.StripChangeID)
+	stack.forkSHA = fork
 	return stack, nil
 }
 

@@ -40,6 +40,7 @@ const (
 type EntryResult struct {
 	Idx         int
 	Commit      Commit
+	PushedSHA   string // commit SHA pushed to Branch (differs from Commit.SHA when StripChangeID rewrites commits)
 	Branch      string
 	BaseBranch  string
 	Action      SyncAction
@@ -106,6 +107,41 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 		return nil, err
 	}
 
+	pushSHAs := make([]string, len(s.Entries))
+	stripped := make([]bool, len(s.Entries))
+	for i, e := range s.Entries {
+		pushSHAs[i] = e.Commit.SHA
+	}
+	if s.StripChangeID {
+		if o.DryRun {
+			rewritten := false
+			for i, e := range s.Entries {
+				if rewritten || e.Commit.ChangeID != "" {
+					stripped[i] = true
+					rewritten = true
+				}
+			}
+		} else {
+			parentSHA := s.forkSHA
+			if parentSHA == "" && s.Entries[0].Commit.SHA != "" {
+				if r := s.commands.git("rev-parse", "--verify", s.Entries[0].Commit.SHA+"^"); r.Code == 0 {
+					parentSHA = r.Stdout
+				}
+			}
+			rewritten := false
+			for i, e := range s.Entries {
+				sha, didRewrite, err := s.commands.strippedCommit(e.Commit.SHA, parentSHA, rewritten)
+				if err != nil {
+					return nil, fmt.Errorf("strip Change-Id on commit %d (%s): %w", e.Idx, shortSHA(e.Commit.SHA), err)
+				}
+				pushSHAs[i] = sha
+				stripped[i] = didRewrite
+				parentSHA = sha
+				rewritten = rewritten || didRewrite
+			}
+		}
+	}
+
 	dryTag := ""
 	if o.DryRun {
 		dryTag = "[dry-run] "
@@ -113,9 +149,11 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 
 	for i := range s.Entries {
 		entry := &s.Entries[i]
+		pushSHA := pushSHAs[i]
 		res := EntryResult{
 			Idx:         entry.Idx,
 			Commit:      entry.Commit,
+			PushedSHA:   pushSHA,
 			Branch:      entry.Branch,
 			BaseBranch:  entry.BaseBranch,
 			MatchReason: entry.MatchReason,
@@ -140,8 +178,12 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 		if s.commands.localBranchExists(entry.Branch) {
 			action = "update"
 		}
-		o.logf("  %sbranch %s (%s) → push %s", dryTag, entry.Branch, action, s.Remote)
-		if err := s.commands.pushBranch(s.Remote, entry.Branch, entry.Commit.SHA, o.DryRun); err != nil {
+		stripNote := ""
+		if stripped[i] {
+			stripNote = ", strip Change-Id"
+		}
+		o.logf("  %sbranch %s (%s%s) → push %s", dryTag, entry.Branch, action, stripNote, s.Remote)
+		if err := s.commands.pushBranch(s.Remote, entry.Branch, pushSHA, o.DryRun); err != nil {
 			o.logf("  ✗ push failed: %v", err)
 			fail(err)
 			continue
@@ -213,6 +255,76 @@ func draftNote(draft bool) string {
 		return " (draft)"
 	}
 	return ""
+}
+
+// stripChangeIDFromMessage removes Change-Id trailer lines from a raw commit
+// message and trims any trailing blank lines left behind.
+func stripChangeIDFromMessage(raw string) (string, bool) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	changed := false
+	for _, ln := range lines {
+		if changeIDLineRe.MatchString(ln) {
+			changed = true
+			continue
+		}
+		out = append(out, ln)
+	}
+	for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+		out = out[:len(out)-1]
+	}
+	if len(out) == 0 {
+		return "\n", changed
+	}
+	return strings.Join(out, "\n") + "\n", changed
+}
+
+// strippedCommit returns a commit object identical to sha except that any
+// Change-Id trailer is removed and its first parent is reparented to newParent.
+// Preserving raw author/committer timestamps keeps the resulting SHA
+// deterministic across repeated Sync calls.
+func (runner commandRunner) strippedCommit(sha, newParent string, parentChanged bool) (string, bool, error) {
+	r := runner.git("show", "-s", "--date=raw", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%B", sha)
+	if r.Code != 0 {
+		return "", false, fmt.Errorf("git show: %s", r.Stderr)
+	}
+	parts := strings.SplitN(r.Stdout, "\x00", 7)
+	if len(parts) != 7 {
+		return "", false, fmt.Errorf("unexpected git show output for %s", sha)
+	}
+	cleanMsg, msgChanged := stripChangeIDFromMessage(parts[6])
+	if !msgChanged && !parentChanged {
+		return sha, false, nil
+	}
+
+	args := []string{"git", "commit-tree", sha + "^{tree}"}
+	pr := runner.git("rev-list", "--parents", "-n", "1", sha)
+	if pr.Code != 0 {
+		return "", false, fmt.Errorf("git rev-list --parents: %s", pr.Stderr)
+	}
+	parents := strings.Fields(pr.Stdout)
+	if newParent != "" {
+		args = append(args, "-p", newParent)
+	} else if len(parents) > 1 {
+		args = append(args, "-p", parents[1])
+	}
+	for _, extra := range parents[min(len(parents), 2):] {
+		args = append(args, "-p", extra)
+	}
+
+	env := []string{
+		"GIT_AUTHOR_NAME=" + parts[0],
+		"GIT_AUTHOR_EMAIL=" + parts[1],
+		"GIT_AUTHOR_DATE=" + parts[2],
+		"GIT_COMMITTER_NAME=" + parts[3],
+		"GIT_COMMITTER_EMAIL=" + parts[4],
+		"GIT_COMMITTER_DATE=" + parts[5],
+	}
+	cr := runner.runCmdWithEnv(cleanMsg, env, args...)
+	if cr.Code != 0 {
+		return "", false, fmt.Errorf("git commit-tree: %s", cr.Stderr)
+	}
+	return strings.TrimSpace(cr.Stdout), true, nil
 }
 
 // pushBranch points the local branch at sha and force-pushes it.

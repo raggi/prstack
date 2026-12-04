@@ -15,8 +15,8 @@
 //	prstack clean [--dry-run]   delete branches for merged/closed PRs
 //
 // Flags work before or after the command.  Per-repo git config
-// (`prstack.base`, `prstack.remote`, `prstack.prefix`, `prstack.draft`)
-// is checked between flags and defaults.
+// (`prstack.base`, `prstack.remote`, `prstack.prefix`, `prstack.draft`,
+// `prstack.push.strip-commit-id`) is checked between flags and defaults.
 package main
 
 import (
@@ -79,6 +79,9 @@ func cmdStatus(stack *prstack.Stack) {
 	fmt.Println()
 	fmt.Println(col("  working prefix : "+stack.Prefix, ansiDim))
 	fmt.Println(col("  base           : "+stack.Base, ansiDim))
+	if stack.StripChangeID {
+		fmt.Println(col("  strip Change-Id: true (prstack.push.strip-commit-id)", ansiDim))
+	}
 	fmt.Println()
 
 	if len(stack.Entries) == 0 {
@@ -198,6 +201,8 @@ flags:
   --prefix PFX        branch prefix (default: current branch)
   --draft             new PRs as draft [default]
   --no-draft          new PRs as ready
+  --strip-change-id   strip Change-Id trailers from pushed commits
+  --no-strip-change-id keep Change-Id trailers on pushed commits
   --dry-run           show actions without making changes
   -v                  verbose output
 
@@ -222,6 +227,8 @@ func main() {
 	prefixFlag := fs.String("prefix", "", "branch prefix override")
 	draftFlag := fs.Bool("draft", true, "create new PRs as draft")
 	noDraft := fs.Bool("no-draft", false, "create new PRs as ready")
+	stripFlag := fs.Bool("strip-change-id", false, "strip Change-Id trailers from pushed commits")
+	noStripFlag := fs.Bool("no-strip-change-id", false, "keep Change-Id trailers on pushed commits")
 	dryRun := fs.Bool("dry-run", false, "print actions, no changes")
 	verbose := fs.Bool("v", false, "verbose output")
 
@@ -260,13 +267,22 @@ func main() {
 	if *noDraft {
 		draft = new(bool) // false
 	}
+	var stripChangeID *bool
+	if *noStripFlag {
+		v := false
+		stripChangeID = &v
+	} else if *stripFlag {
+		v := true
+		stripChangeID = &v
+	}
 
 	opts := prstack.Options{
-		Identity: prstack.IdentityMatching,
-		Base:     *baseFlag,
-		Remote:   *remoteFlag,
-		Prefix:   *prefixFlag,
-		Draft:    draft,
+		Identity:      prstack.IdentityMatching,
+		Base:          *baseFlag,
+		Remote:        *remoteFlag,
+		Prefix:        *prefixFlag,
+		Draft:         draft,
+		StripChangeID: stripChangeID,
 	}
 	_ = *draftFlag // kept for usage; default handled by the library
 
@@ -277,8 +293,8 @@ func main() {
 
 	if *verbose {
 		fmt.Println(col(
-			fmt.Sprintf("remote=%s  base=%s  prefix=%s  draft=%v",
-				stack.Remote, stack.Base, stack.Prefix, stack.Draft),
+			fmt.Sprintf("remote=%s  base=%s  prefix=%s  draft=%v  strip-change-id=%v",
+				stack.Remote, stack.Base, stack.Prefix, stack.Draft, stack.StripChangeID),
 			ansiDim,
 		))
 	}
