@@ -40,10 +40,18 @@ const (
 // request stack during Sync.
 type GitHubStackResult struct {
 	Action       GitHubStackAction
-	StackNumber  int   // active GitHub stack number after Sync, or 0 if none/dry-run
-	Unstacked    []int // GitHub stack numbers unstacked during Sync
-	PullRequests []int // unmerged PR numbers in the stack (bottom to top)
+	StackNumber  int    // active GitHub stack number after Sync, or 0 if none/dry-run
+	StackURL     string // web URL for the active GitHub stack, or "" if none
+	Unstacked    []int  // GitHub stack numbers unstacked during Sync
+	PullRequests []int  // unmerged PR numbers in the stack (bottom to top)
 	Err          error
+}
+
+func githubStackURL(repo string, number int) string {
+	if repo == "" || number <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("https://%s/stack/%d", repo, number)
 }
 
 // ── REST API wire types ───────────────────────────────────────────────────────

@@ -604,18 +604,25 @@ func (s *Stack) reconcileGitHubStack(repo string, plan githubStackPlan, unsuppor
 
 	if plan.keepStack != 0 {
 		res.StackNumber = plan.keepStack
+		res.StackURL = githubStackURL(repo, plan.keepStack)
 		res.PullRequests = finalPRs
 		addedCount := unmergedCount - plan.existingPrefixLen
 		if addedCount <= 0 {
 			res.Action = GitHubStackUnchanged
 			o.logf("")
 			o.logf("%s✓ GitHub stack #%d already up to date", dryTag, plan.keepStack)
+			if res.StackURL != "" {
+				o.logf("  %s", res.StackURL)
+			}
 			return nil
 		}
 		if o.DryRun {
 			res.Action = GitHubStackExtended
 			o.logf("")
 			o.logf("%swould add %d PR(s) to GitHub stack #%d", dryTag, addedCount, plan.keepStack)
+			if res.StackURL != "" {
+				o.logf("  %s", res.StackURL)
+			}
 			return nil
 		}
 		toAdd := finalPRs[plan.existingPrefixLen:]
@@ -635,6 +642,9 @@ func (s *Stack) reconcileGitHubStack(repo string, plan githubStackPlan, unsuppor
 		res.Action = GitHubStackExtended
 		o.logf("")
 		o.logf("✓ GitHub stack #%d updated (added %s)", plan.keepStack, formatPRList(toAdd))
+		if res.StackURL != "" {
+			o.logf("  %s", res.StackURL)
+		}
 		return nil
 	}
 
@@ -673,10 +683,14 @@ func (s *Stack) reconcileGitHubStack(repo string, plan githubStackPlan, unsuppor
 	}
 	res.Action = action
 	res.StackNumber = created.Number
+	res.StackURL = githubStackURL(repo, created.Number)
 	res.PullRequests = finalPRs
 	o.logf("")
 	if created.Number != 0 {
 		o.logf("✓ GitHub stack #%d created (%s)", created.Number, formatPRList(finalPRs))
+		if res.StackURL != "" {
+			o.logf("  %s", res.StackURL)
+		}
 	} else {
 		o.logf("✓ GitHub stack created (%s)", formatPRList(finalPRs))
 	}

@@ -785,13 +785,21 @@ func TestGitHubStackLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load 2: %v", err)
 	}
-	rep, err = s.Sync(SyncOptions{})
+	var sync2Logs []string
+	rep, err = s.Sync(SyncOptions{
+		Log: func(format string, args ...any) { sync2Logs = append(sync2Logs, fmt.Sprintf(format, args...)) },
+	})
 	if err != nil {
 		t.Fatalf("Sync 2: %v", err)
 	}
+	const wantStack1URL = "https://github.com/example/project/stack/1"
 	if rep.GitHubStack.Action != GitHubStackCreated || rep.GitHubStack.StackNumber != 1 ||
+		rep.GitHubStack.StackURL != wantStack1URL ||
 		!reflect.DeepEqual(rep.GitHubStack.PullRequests, []int{101, 102}) {
-		t.Fatalf("Sync 2 GitHubStack = %+v, want created #1 [101 102]", rep.GitHubStack)
+		t.Fatalf("Sync 2 GitHubStack = %+v, want created #1 (%s) [101 102]", rep.GitHubStack, wantStack1URL)
+	}
+	if !strings.Contains(strings.Join(sync2Logs, "\n"), "  "+wantStack1URL) {
+		t.Fatalf("Sync 2 logs missing stack URL %s:\n%s", wantStack1URL, strings.Join(sync2Logs, "\n"))
 	}
 
 	// 3. Amend commit 2 (same stack shape) -> keeps stack #1 unchanged (no unstack, only 1 GET).
@@ -810,8 +818,9 @@ func TestGitHubStackLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Sync 3: %v", err)
 	}
-	if rep.GitHubStack.Action != GitHubStackUnchanged || rep.GitHubStack.StackNumber != 1 {
-		t.Fatalf("Sync 3 GitHubStack = %+v, want unchanged #1", rep.GitHubStack)
+	if rep.GitHubStack.Action != GitHubStackUnchanged || rep.GitHubStack.StackNumber != 1 ||
+		rep.GitHubStack.StackURL != wantStack1URL {
+		t.Fatalf("Sync 3 GitHubStack = %+v, want unchanged #1 (%s)", rep.GitHubStack, wantStack1URL)
 	}
 	st := env.readState(t)
 	getCount := 0
@@ -839,8 +848,9 @@ func TestGitHubStackLifecycle(t *testing.T) {
 		t.Fatalf("Sync 4: %v", err)
 	}
 	if rep.GitHubStack.Action != GitHubStackExtended || rep.GitHubStack.StackNumber != 1 ||
+		rep.GitHubStack.StackURL != wantStack1URL ||
 		!reflect.DeepEqual(rep.GitHubStack.PullRequests, []int{101, 102, 103}) {
-		t.Fatalf("Sync 4 GitHubStack = %+v, want extended #1 [101 102 103]", rep.GitHubStack)
+		t.Fatalf("Sync 4 GitHubStack = %+v, want extended #1 (%s) [101 102 103]", rep.GitHubStack, wantStack1URL)
 	}
 	st = env.readState(t)
 	for _, ev := range st.Events {
@@ -875,6 +885,7 @@ func TestGitHubStackLifecycle(t *testing.T) {
 		t.Fatalf("Sync 5 (insert at bottom): %v", err)
 	}
 	if rep.GitHubStack.Action != GitHubStackRecreated || rep.GitHubStack.StackNumber != 2 ||
+		rep.GitHubStack.StackURL != "https://github.com/example/project/stack/2" ||
 		!reflect.DeepEqual(rep.GitHubStack.Unstacked, []int{1}) ||
 		!reflect.DeepEqual(rep.GitHubStack.PullRequests, []int{104, 101, 102, 103}) {
 		t.Fatalf("Sync 5 GitHubStack = %+v, want recreated #2 unstacked=[1] prs=[104 101 102 103]", rep.GitHubStack)
