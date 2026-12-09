@@ -102,6 +102,34 @@ exec "$REAL_TEST_GIT" "$@"
 `
 	ghScript := `#!/bin/sh
 expected=$("$REAL_TEST_GIT" config --local test.github-repo) || exit 1
+printf '%s\n' "$*" >> .test-gh.log
+if [ "$1" = api ]; then
+  host=
+  method=GET
+  path=
+  prev=
+  for arg do
+    case "$prev" in
+      --hostname) host=$arg ;;
+      -X) method=$arg ;;
+    esac
+    prev=$arg
+    path=$arg
+  done
+  owner_repo=$(printf '%s' "$path" | sed -n 's|^repos/\([^/]*/[^/?]*\)/.*|\1|p')
+  if [ "$host/$owner_repo" != "$expected" ]; then
+    echo "wrong repository: $host/$owner_repo, expected $expected" >&2
+    exit 1
+  fi
+  case "$method:$path" in
+    GET:*/stacks\?*) printf '[]\n' ;;
+    POST:*/stacks) cat >/dev/null; printf '{"id":1,"number":1,"open":true,"base":{"ref":"main"},"pull_requests":[]}\n' ;;
+    POST:*/stacks/*/add) cat >/dev/null; printf '{"id":1,"number":1,"open":true,"base":{"ref":"main"},"pull_requests":[]}\n' ;;
+    POST:*/stacks/*/unstack) ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
 repo=
 prev=
 for arg do
@@ -112,7 +140,6 @@ if [ "$repo" != "$expected" ]; then
   echo "wrong repository: $repo, expected $expected" >&2
   exit 1
 fi
-printf '%s\n' "$*" >> .test-gh.log
 case "$2" in
   list) cat .test-prs.json ;;
   create)

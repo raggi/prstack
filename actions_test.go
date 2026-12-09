@@ -13,6 +13,10 @@ func TestLinkRepairsStackBeforeSync(t *testing.T) {
 	bodyPath := filepath.Join(bin, "body")
 	t.Setenv("GH_TEST_BODY", bodyPath)
 	script := `#!/bin/sh
+if [ "$1" = api ]; then
+  echo '[]'
+  exit 0
+fi
 case "$2" in
   list) echo '[{"number":22480,"state":"OPEN","headRefName":"topic-original","body":"old PR body"}]' ;;
   edit) cat > "$GH_TEST_BODY" ;;

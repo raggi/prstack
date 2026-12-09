@@ -220,6 +220,11 @@ func TestLoadDefaultsToChangeIDWithMatchingOptIn(t *testing.T) {
 
 func TestStrictSyncAllowsExplicitNewIdentityAlongsideOrphan(t *testing.T) {
 	initTestRepo(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nif [ \"$1\" = api ]; then echo '[]'; exit 0; fi\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	prs := map[string]prRecord{"topic-old": mkRec("topic-old", 1, &Manifest{ChangeID: testChangeIDB})}
 	stack, err := reconcileByChangeID([]Commit{{ChangeID: testChangeIDA}}, "topic", "main", prs)
 	if err != nil {

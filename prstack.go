@@ -74,6 +74,12 @@ type Options struct {
 	// object store to remove Change-Id trailers without modifying the local
 	// branch or working tree. Nil: `prstack.push.strip-commit-id`, then false.
 	StripChangeID *bool
+	// GitHubStack controls whether Sync maintains unmerged stack PRs in a
+	// native GitHub pull request stack via the GitHub Stacks REST API. When
+	// false, Sync removes any existing GitHub stack containing the stack's
+	// PRs and does not create or extend one. Nil: `prstack.github-stack`,
+	// then true.
+	GitHubStack *bool
 }
 
 // resolveStr resolves a flag/config/default string option.
@@ -113,6 +119,10 @@ func (runner commandRunner) resolveDraft(flagVal *bool) bool {
 
 func (runner commandRunner) resolveStripChangeID(flagVal *bool) bool {
 	return runner.resolveBool(flagVal, "push.strip-commit-id", false)
+}
+
+func (runner commandRunner) resolveGitHubStack(flagVal *bool) bool {
+	return runner.resolveBool(flagVal, "github-stack", true)
 }
 
 // ── data types ────────────────────────────────────────────────────────────────
@@ -183,6 +193,7 @@ type Stack struct {
 	Remote        string // git remote
 	Draft         bool   // whether Sync creates new PRs as drafts
 	StripChangeID bool   // whether Sync strips Change-Id trailers from pushed commits
+	GitHubStack   bool   // whether Sync maintains a native GitHub pull request stack
 	Entries       []StackEntry
 	Orphans       []Orphan
 	repo          string
@@ -264,6 +275,7 @@ func Load(opts Options) (*Stack, error) {
 	stack.Remote = remote
 	stack.Draft = runner.resolveDraft(opts.Draft)
 	stack.StripChangeID = runner.resolveStripChangeID(opts.StripChangeID)
+	stack.GitHubStack = runner.resolveGitHubStack(opts.GitHubStack)
 	stack.forkSHA = fork
 	return stack, nil
 }

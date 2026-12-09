@@ -96,6 +96,23 @@ func TestPRCommandsUseSelectedRepo(t *testing.T) {
 	t.Setenv("GH_REPO", "github.com/wrong/default")
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$GH_TEST_LOG"
+if [ "$1" = api ]; then
+  host=
+  path=
+  prev=
+  for arg do
+    if [ "$prev" = --hostname ]; then host=$arg; fi
+    prev=$arg
+    path=$arg
+  done
+  owner_repo=$(printf '%s' "$path" | sed -n 's|^repos/\([^/]*/[^/?]*\)/.*|\1|p')
+  if [ "$host/$owner_repo" != ghe.example.com/team/project ]; then
+    echo "wrong repository: $host/$owner_repo" >&2
+    exit 1
+  fi
+  printf '[]\n'
+  exit 0
+fi
 repo=
 prev=
 for arg do
@@ -159,6 +176,7 @@ esac
 	got := strings.Split(strings.TrimSpace(string(data)), "\n")
 	want := []string{
 		"pr list --repo " + repo + " --state all --limit 500 --json number,url,state,title,baseRefName,isDraft,headRefName,body",
+		"api --hostname ghe.example.com -H Accept: application/vnd.github+json repos/team/project/stacks?pull_request=41",
 		"pr edit 41 --repo " + repo + " --title first --body-file - --base main",
 		"pr create --repo " + repo + " --head topic-bbbbbbbb --base topic-aaaaaaaa --title second --body-file - --draft",
 		"pr view 41 --repo " + repo + " --web",

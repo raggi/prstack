@@ -16,7 +16,8 @@
 //
 // Flags work before or after the command.  Per-repo git config
 // (`prstack.base`, `prstack.remote`, `prstack.prefix`, `prstack.draft`,
-// `prstack.push.strip-commit-id`) is checked between flags and defaults.
+// `prstack.push.strip-commit-id`, `prstack.github-stack`) is checked between
+// flags and defaults.
 package main
 
 import (
@@ -81,6 +82,9 @@ func cmdStatus(stack *prstack.Stack) {
 	fmt.Println(col("  base           : "+stack.Base, ansiDim))
 	if stack.StripChangeID {
 		fmt.Println(col("  strip Change-Id: true (prstack.push.strip-commit-id)", ansiDim))
+	}
+	if !stack.GitHubStack {
+		fmt.Println(col("  github stack   : disabled (prstack.github-stack)", ansiDim))
 	}
 	fmt.Println()
 
@@ -203,6 +207,8 @@ flags:
   --no-draft          new PRs as ready
   --strip-change-id   strip Change-Id trailers from pushed commits
   --no-strip-change-id keep Change-Id trailers on pushed commits
+  --github-stack      maintain unmerged PRs in a GitHub PR stack [default]
+  --no-github-stack   disable GitHub PR stacks (unstack on sync)
   --dry-run           show actions without making changes
   -v                  verbose output
 
@@ -229,12 +235,20 @@ func main() {
 	noDraft := fs.Bool("no-draft", false, "create new PRs as ready")
 	stripFlag := fs.Bool("strip-change-id", false, "strip Change-Id trailers from pushed commits")
 	noStripFlag := fs.Bool("no-strip-change-id", false, "keep Change-Id trailers on pushed commits")
+	ghStackFlag := fs.Bool("github-stack", true, "maintain unmerged PRs in a GitHub PR stack")
+	noGHStackFlag := fs.Bool("no-github-stack", false, "disable GitHub PR stacks and unstack on sync")
 	dryRun := fs.Bool("dry-run", false, "print actions, no changes")
 	verbose := fs.Bool("v", false, "verbose output")
+
+	seenFlags := map[string]bool{}
+	recordSeen := func() {
+		fs.Visit(func(f *flag.Flag) { seenFlags[f.Name] = true })
+	}
 
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		os.Exit(2)
 	}
+	recordSeen()
 
 	args := fs.Args()
 	if len(args) == 0 {
@@ -249,6 +263,7 @@ func main() {
 	// flag.Parse stops at the first positional, so re-parse the remainder
 	// and drop any flag-looking tokens from the positional args.
 	if err := fs.Parse(cmdArgs); err == nil {
+		recordSeen()
 		cmdArgs = fs.Args()
 		filtered := cmdArgs[:0]
 		for _, a := range cmdArgs {
@@ -275,6 +290,14 @@ func main() {
 		v := true
 		stripChangeID = &v
 	}
+	var githubStack *bool
+	if *noGHStackFlag {
+		v := false
+		githubStack = &v
+	} else if seenFlags["github-stack"] {
+		v := *ghStackFlag
+		githubStack = &v
+	}
 
 	opts := prstack.Options{
 		Identity:      prstack.IdentityMatching,
@@ -283,6 +306,7 @@ func main() {
 		Prefix:        *prefixFlag,
 		Draft:         draft,
 		StripChangeID: stripChangeID,
+		GitHubStack:   githubStack,
 	}
 	_ = *draftFlag // kept for usage; default handled by the library
 
@@ -293,8 +317,8 @@ func main() {
 
 	if *verbose {
 		fmt.Println(col(
-			fmt.Sprintf("remote=%s  base=%s  prefix=%s  draft=%v  strip-change-id=%v",
-				stack.Remote, stack.Base, stack.Prefix, stack.Draft, stack.StripChangeID),
+			fmt.Sprintf("remote=%s  base=%s  prefix=%s  draft=%v  strip-change-id=%v  github-stack=%v",
+				stack.Remote, stack.Base, stack.Prefix, stack.Draft, stack.StripChangeID, stack.GitHubStack),
 			ansiDim,
 		))
 	}

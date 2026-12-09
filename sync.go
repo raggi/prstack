@@ -1,6 +1,7 @@
 package prstack
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -61,23 +62,57 @@ type SyncReport struct {
 	// Orphans are the stack PRs matched by no local commit.  Sync never
 	// touches them; see Clean, Link, or close them yourself.
 	Orphans []Orphan
+	// GitHubStack records the outcome of reconciling GitHub's native pull
+	// request stack (creating, extending, recreating, or unstacking).
+	GitHubStack GitHubStackResult
 }
 
 // Sync pushes every entry's branch to the remote and creates or updates its
 // PR, rewriting the hidden manifest so future syncs match exactly.  Each
 // entry's PR base is chained to the branch below it.
 //
+// When [Stack.GitHubStack] is true (the default from [Load]), Sync also
+// maintains unmerged entries in a native GitHub pull request stack: pure
+// updates and top appends preserve the existing stack, while structural
+// changes (insert, split, reorder, drop, or base change) unstack before
+// pushing and retargeting, then recreate the stack. When [Stack.GitHubStack]
+// is false, Sync unstacks any existing GitHub stack containing this stack's
+// PRs and does not create or extend one.
+//
 // Sync revalidates commit identities before making any changes. In matching
 // mode it also rejects new entries alongside unmatched open PRs. Use
 // [Stack.Link] to recover a lost mapping, or close dropped PRs.
 // Per-entry failures are recorded in EntryResult.Err and do not abort the
-// run. The returned error reports failures before any action.
+// run. The returned error reports preflight or GitHub stack failures.
 func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 	if err := s.validateIdentity(); err != nil {
 		return nil, err
 	}
 	report := &SyncReport{DryRun: o.DryRun, Orphans: s.Orphans}
+
+	existingOpenPRs := s.existingOpenPRNumbers()
 	if len(s.Entries) == 0 {
+		if s.GitHubStack || len(existingOpenPRs) == 0 {
+			return report, nil
+		}
+		repo, err := s.repository()
+		if err != nil {
+			return nil, err
+		}
+		existingStacks, err := s.commands.discoverGitHubStacks(repo, existingOpenPRs)
+		if errors.Is(err, errGitHubStacksUnsupported) {
+			return report, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("discover GitHub stacks: %w", err)
+		}
+		plan := planGitHubStack(false, s.Base, nil, existingStacks)
+		if err := s.unstackPlanned(repo, plan.unstack, "GitHub stacks disabled", o, &report.GitHubStack); err != nil {
+			return report, err
+		}
+		if len(report.GitHubStack.Unstacked) > 0 {
+			report.GitHubStack.Action = GitHubStackUnstacked
+		}
 		return report, nil
 	}
 
@@ -105,6 +140,40 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 	repo, err := s.repository()
 	if err != nil {
 		return nil, err
+	}
+
+	dryTag := ""
+	if o.DryRun {
+		dryTag = "[dry-run] "
+	}
+
+	// Discover and plan GitHub native stack reconciliation before any push or
+	// PR base edit. GitHub blocks base-branch changes (422) on stacked PRs, so
+	// structural changes and disabled stacks must unstack first.
+	var existingStacks []ghStackJSON
+	stacksUnsupported := false
+	if len(existingOpenPRs) > 0 {
+		existingStacks, err = s.commands.discoverGitHubStacks(repo, existingOpenPRs)
+		if errors.Is(err, errGitHubStacksUnsupported) {
+			stacksUnsupported = true
+			if s.GitHubStack {
+				report.GitHubStack.Action = GitHubStackUnsupported
+				o.logf("⚠ GitHub Stacks API unavailable on this repository; continuing without native stack")
+			}
+		} else if err != nil {
+			return nil, fmt.Errorf("discover GitHub stacks: %w", err)
+		}
+	}
+
+	stackPlan := planGitHubStack(s.GitHubStack, s.Base, s.Entries, existingStacks)
+	if !stacksUnsupported && len(stackPlan.unstack) > 0 {
+		reason := "stack structure changed"
+		if !s.GitHubStack {
+			reason = "GitHub stacks disabled"
+		}
+		if err := s.unstackPlanned(repo, stackPlan.unstack, reason, o, &report.GitHubStack); err != nil {
+			return report, err
+		}
 	}
 
 	pushSHAs := make([]string, len(s.Entries))
@@ -142,10 +211,8 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 		}
 	}
 
-	dryTag := ""
-	if o.DryRun {
-		dryTag = "[dry-run] "
-	}
+	stackedPush := s.GitHubStack && !stacksUnsupported &&
+		(stackPlan.keepStack != 0 || len(desiredUnmergedEntries(s.Entries)) >= 2)
 
 	for i := range s.Entries {
 		entry := &s.Entries[i]
@@ -183,7 +250,7 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 			stripNote = ", strip Change-Id"
 		}
 		o.logf("  %sbranch %s (%s%s) → push %s", dryTag, entry.Branch, action, stripNote, s.Remote)
-		if err := s.commands.pushBranch(s.Remote, entry.Branch, pushSHA, o.DryRun); err != nil {
+		if err := s.commands.pushBranch(s.Remote, entry.Branch, pushSHA, o.DryRun, stackedPush); err != nil {
 			o.logf("  ✗ push failed: %v", err)
 			fail(err)
 			continue
@@ -212,6 +279,9 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 					fail(err)
 					continue
 				}
+				if baseChanged {
+					entry.PR.Base = entry.BaseBranch
+				}
 			}
 			o.logf("  %s✓ PR #%d updated (%s)", dryTag, entry.PR.Number, strings.Join(updates, ", "))
 			if entry.PR.URL != "" {
@@ -235,6 +305,7 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 			}
 			entry.PR.Number = num
 			entry.PR.URL = url
+			entry.PR.Base = entry.BaseBranch
 			entry.PR.State = PRStateOpen
 			if s.Draft {
 				entry.PR.State = PRStateDraft
@@ -247,7 +318,179 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 		report.Entries = append(report.Entries, res)
 	}
 
+	if err := s.reconcileGitHubStack(repo, stackPlan, stacksUnsupported, o, report); err != nil {
+		return report, err
+	}
 	return report, nil
+}
+
+func (s *Stack) existingOpenPRNumbers() []int {
+	var nums []int
+	seen := make(map[int]bool)
+	add := func(n int) {
+		if n != 0 && !seen[n] {
+			seen[n] = true
+			nums = append(nums, n)
+		}
+	}
+	for _, e := range s.Entries {
+		if e.PR.Number != 0 && isUnmergedEntry(e) {
+			add(e.PR.Number)
+		}
+	}
+	for _, orph := range s.Orphans {
+		if orph.PR.Number != 0 && isOpenPRState(orph.PR.State) {
+			add(orph.PR.Number)
+		}
+	}
+	return nums
+}
+
+func (s *Stack) unstackPlanned(repo string, stackNums []int, reason string, o SyncOptions, res *GitHubStackResult) error {
+	dryTag := ""
+	if o.DryRun {
+		dryTag = "[dry-run] "
+	}
+	for _, num := range stackNums {
+		if o.DryRun {
+			o.logf("%swould unstack GitHub stack #%d (%s)", dryTag, num, reason)
+		} else {
+			if err := s.commands.ghUnstack(repo, num); err != nil {
+				res.Action = GitHubStackFailed
+				res.Err = fmt.Errorf("unstack GitHub stack #%d: %w", num, err)
+				o.logf("✗ unstack GitHub stack #%d failed: %v", num, err)
+				return res.Err
+			}
+			o.logf("✓ unstacked GitHub stack #%d (%s)", num, reason)
+		}
+		res.Unstacked = append(res.Unstacked, num)
+	}
+	return nil
+}
+
+func (s *Stack) reconcileGitHubStack(repo string, plan githubStackPlan, unsupported bool, o SyncOptions, report *SyncReport) error {
+	res := &report.GitHubStack
+	dryTag := ""
+	if o.DryRun {
+		dryTag = "[dry-run] "
+	}
+
+	if !s.GitHubStack {
+		if len(res.Unstacked) > 0 {
+			res.Action = GitHubStackUnstacked
+		}
+		return nil
+	}
+	if unsupported {
+		res.Action = GitHubStackUnsupported
+		return nil
+	}
+
+	var finalPRs []int
+	unmergedCount := 0
+	for i, e := range s.Entries {
+		if !isUnmergedEntry(e) {
+			continue
+		}
+		unmergedCount++
+		if i < len(report.Entries) && report.Entries[i].Err != nil {
+			res.Action = GitHubStackFailed
+			res.Err = fmt.Errorf("cannot update GitHub stack: entry %d failed to sync", e.Idx)
+			o.logf("")
+			o.logf("⚠ skipping GitHub stack update: one or more unmerged PRs failed to sync")
+			return nil
+		}
+		if !o.DryRun && e.PR.Number == 0 {
+			res.Action = GitHubStackFailed
+			res.Err = fmt.Errorf("cannot update GitHub stack: entry %d has no PR number", e.Idx)
+			o.logf("")
+			o.logf("⚠ skipping GitHub stack update: entry %d has no PR number", e.Idx)
+			return nil
+		}
+		if e.PR.Number != 0 {
+			finalPRs = append(finalPRs, e.PR.Number)
+		}
+	}
+
+	if plan.keepStack != 0 {
+		res.StackNumber = plan.keepStack
+		res.PullRequests = finalPRs
+		addedCount := unmergedCount - plan.existingPrefixLen
+		if addedCount <= 0 {
+			res.Action = GitHubStackUnchanged
+			o.logf("")
+			o.logf("%s✓ GitHub stack #%d already up to date", dryTag, plan.keepStack)
+			return nil
+		}
+		if o.DryRun {
+			res.Action = GitHubStackExtended
+			o.logf("")
+			o.logf("%swould add %d PR(s) to GitHub stack #%d", dryTag, addedCount, plan.keepStack)
+			return nil
+		}
+		toAdd := finalPRs[plan.existingPrefixLen:]
+		if _, err := s.commands.ghAddToStack(repo, plan.keepStack, toAdd); err != nil {
+			if errors.Is(err, errGitHubStacksUnsupported) {
+				res.Action = GitHubStackUnsupported
+				o.logf("")
+				o.logf("⚠ GitHub Stacks API unavailable on this repository; continuing without native stack")
+				return nil
+			}
+			res.Action = GitHubStackFailed
+			res.Err = fmt.Errorf("add to GitHub stack #%d: %w", plan.keepStack, err)
+			o.logf("")
+			o.logf("✗ GitHub stack #%d update failed: %v", plan.keepStack, err)
+			return res.Err
+		}
+		res.Action = GitHubStackExtended
+		o.logf("")
+		o.logf("✓ GitHub stack #%d updated (added %s)", plan.keepStack, formatPRList(toAdd))
+		return nil
+	}
+
+	if unmergedCount < 2 {
+		if len(res.Unstacked) > 0 {
+			res.Action = GitHubStackUnstacked
+		}
+		return nil
+	}
+
+	action := GitHubStackCreated
+	if len(res.Unstacked) > 0 {
+		action = GitHubStackRecreated
+	}
+	if o.DryRun {
+		res.Action = action
+		res.PullRequests = finalPRs
+		o.logf("")
+		o.logf("%swould create GitHub stack (%d PRs)", dryTag, unmergedCount)
+		return nil
+	}
+
+	created, err := s.commands.ghCreateStack(repo, finalPRs)
+	if err != nil {
+		if errors.Is(err, errGitHubStacksUnsupported) {
+			res.Action = GitHubStackUnsupported
+			o.logf("")
+			o.logf("⚠ GitHub Stacks API unavailable on this repository; continuing without native stack")
+			return nil
+		}
+		res.Action = GitHubStackFailed
+		res.Err = fmt.Errorf("create GitHub stack: %w", err)
+		o.logf("")
+		o.logf("✗ GitHub stack create failed: %v", err)
+		return res.Err
+	}
+	res.Action = action
+	res.StackNumber = created.Number
+	res.PullRequests = finalPRs
+	o.logf("")
+	if created.Number != 0 {
+		o.logf("✓ GitHub stack #%d created (%s)", created.Number, formatPRList(finalPRs))
+	} else {
+		o.logf("✓ GitHub stack created (%s)", formatPRList(finalPRs))
+	}
+	return nil
 }
 
 func draftNote(draft bool) string {
@@ -328,7 +571,10 @@ func (runner commandRunner) strippedCommit(sha, newParent string, parentChanged 
 }
 
 // pushBranch points the local branch at sha and force-pushes it.
-func (runner commandRunner) pushBranch(remote, branch, sha string, dryRun bool) error {
+// When stackedPush is true and the branch already exists on the remote, it
+// sends `-o pull.stacked` so GitHub preserves approvals on tree-same rebases,
+// falling back cleanly if the remote does not support push options.
+func (runner commandRunner) pushBranch(remote, branch, sha string, dryRun, stackedPush bool) error {
 	if dryRun {
 		return nil
 	}
@@ -343,9 +589,20 @@ func (runner commandRunner) pushBranch(remote, branch, sha string, dryRun bool) 
 			return fmt.Errorf("branch: %s", r.Stderr)
 		}
 	}
+	refspec := branch + ":" + branch
+	if stackedPush && runner.remoteBranchExists(remote, branch) {
+		r := runner.git("push", remote, refspec, "--force-with-lease", "-o", "pull.stacked")
+		if r.Code == 0 {
+			return nil
+		}
+		if !strings.Contains(r.Stderr, "does not support push options") {
+			if r := runner.git("push", remote, refspec, "--force", "-o", "pull.stacked"); r.Code == 0 {
+				return nil
+			}
+		}
+	}
 	// Try force-with-lease first; fall back to --force for brand-new branches
 	// where there's no remote tracking ref yet.
-	refspec := branch + ":" + branch
 	r := runner.git("push", remote, refspec, "--force-with-lease")
 	if r.Code != 0 {
 		r = runner.git("push", remote, refspec, "--force")

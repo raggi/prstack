@@ -110,6 +110,10 @@ func TestSyncRewrittenSingletonReusesPR(t *testing.T) {
 	t.Setenv("GH_TEST_BODY", body)
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$GH_TEST_LOG"
+if [ "$1" = api ]; then
+  echo '[]'
+  exit 0
+fi
 case "$2" in
   list) cat "$GH_TEST_STATE" ;;
   create) cat > "$GH_TEST_BODY"; echo https://github.com/example/ex/pull/22480 ;;
