@@ -634,12 +634,14 @@ func reconcile(commits []Commit, prefix, base string, prs map[string]prRecord, h
 }
 
 func stackFromEntries(entries []StackEntry, prefix, base string, prs map[string]prRecord, used map[string]bool) *Stack {
-	// Chain each entry's PR base to the branch below it.
+	// Chain each entry's PR base to the branch below it, skipping merged PRs
+	// so unmerged entries above a merged commit target the upstream base rather
+	// than a merged PR's branch.
+	prevBase := base
 	for i := range entries {
-		if i == 0 {
-			entries[i].BaseBranch = base
-		} else {
-			entries[i].BaseBranch = entries[i-1].Branch
+		entries[i].BaseBranch = prevBase
+		if entries[i].PR.State != PRStateMerged {
+			prevBase = entries[i].Branch
 		}
 	}
 

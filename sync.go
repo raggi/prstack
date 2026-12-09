@@ -3,6 +3,8 @@ package prstack
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -62,6 +64,9 @@ type SyncReport struct {
 	// Orphans are the stack PRs matched by no local commit.  Sync never
 	// touches them; see Clean, Link, or close them yourself.
 	Orphans []Orphan
+	// RebasedOnto is the upstream ref (for example, "origin/main") when Sync
+	// rebased the local branch to drop leading commits whose PRs already merged.
+	RebasedOnto string
 	// GitHubStack records the outcome of reconciling GitHub's native pull
 	// request stack (creating, extending, recreating, or unstacking).
 	GitHubStack GitHubStackResult
@@ -90,6 +95,49 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 	}
 	report := &SyncReport{DryRun: o.DryRun, Orphans: s.Orphans}
 
+	dryTag := ""
+	if o.DryRun {
+		dryTag = "[dry-run] "
+	}
+
+	// Validate preflight conditions before any local rebase or remote writes.
+	if err := s.validateSyncPreflight(); err != nil {
+		return nil, err
+	}
+
+	// If local commits still match already-merged PRs, try a clean rebase onto
+	// the latest upstream base before pushing or touching GitHub PRs/stacks.
+	mergedPrefix, midStackMerged := leadingMergedPrefix(s.Entries)
+	if len(midStackMerged) > 0 {
+		baseRef := s.upstreamBaseRef()
+		return nil, fmt.Errorf("refusing to sync: merged PRs appear above unmerged commits (%s); rebase onto %s manually",
+			formatMergedEntries(midStackMerged), baseRef)
+	}
+	if len(mergedPrefix) > 0 {
+		baseRef := s.upstreamBaseRef()
+		if o.DryRun {
+			report.RebasedOnto = baseRef
+			o.logf("%swould rebase onto %s to drop merged PRs: %s", dryTag, baseRef, formatMergedEntries(mergedPrefix))
+		} else {
+			repo, err := s.repository()
+			if err != nil {
+				return nil, err
+			}
+			rebasedOnto, err := s.rebasePastMerged(repo, mergedPrefix, o)
+			if err != nil {
+				return nil, err
+			}
+			report.RebasedOnto = rebasedOnto
+			report.Orphans = s.Orphans
+			if err := s.validateIdentity(); err != nil {
+				return nil, err
+			}
+			if err := s.validateSyncPreflight(); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	existingOpenPRs := s.existingOpenPRNumbers()
 	if len(s.Entries) == 0 {
 		if s.GitHubStack || len(existingOpenPRs) == 0 {
@@ -116,35 +164,17 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 		return report, nil
 	}
 
-	branches := make(map[string]bool)
-	hasNew := false
 	for _, e := range s.Entries {
-		if branches[e.Branch] {
-			return nil, fmt.Errorf("multiple commits map to branch %s; resolve the branch-name collision before syncing", e.Branch)
-		}
-		branches[e.Branch] = true
-		hasNew = hasNew || e.PR.Number == 0
-	}
-	if hasNew && s.identity == IdentityMatching {
-		var open []string
-		for _, orphan := range s.Orphans {
-			if orphan.PR.State == PRStateOpen || orphan.PR.State == PRStateDraft {
-				open = append(open, fmt.Sprintf("%s (PR #%d)", orphan.Branch, orphan.PR.Number))
-			}
-		}
-		if len(open) > 0 {
-			return nil, fmt.Errorf("refusing to create new PRs while open stack PRs have no matching commit: %s; a rewritten commit may have lost its mapping; use prstack link N BRANCH to reuse a PR, or close dropped PRs before syncing", strings.Join(open, ", "))
+		if e.PR.Number != 0 && e.PR.State == PRStateMerged && !o.DryRun {
+			baseRef := s.upstreamBaseRef()
+			return nil, fmt.Errorf("refusing to sync while local branch still contains merged PR %s (PR #%d); rebase onto %s manually",
+				e.Branch, e.PR.Number, baseRef)
 		}
 	}
 
 	repo, err := s.repository()
 	if err != nil {
 		return nil, err
-	}
-
-	dryTag := ""
-	if o.DryRun {
-		dryTag = "[dry-run] "
 	}
 
 	// Discover and plan GitHub native stack reconciliation before any push or
@@ -216,6 +246,9 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 
 	for i := range s.Entries {
 		entry := &s.Entries[i]
+		if o.DryRun && entry.PR.Number != 0 && entry.PR.State == PRStateMerged {
+			continue
+		}
 		pushSHA := pushSHAs[i]
 		res := EntryResult{
 			Idx:         entry.Idx,
@@ -324,6 +357,148 @@ func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 	return report, nil
 }
 
+func (s *Stack) validateSyncPreflight() error {
+	branches := make(map[string]bool)
+	hasNew := false
+	for _, e := range s.Entries {
+		if branches[e.Branch] {
+			return fmt.Errorf("multiple commits map to branch %s; resolve the branch-name collision before syncing", e.Branch)
+		}
+		branches[e.Branch] = true
+		hasNew = hasNew || e.PR.Number == 0
+	}
+	if hasNew && s.identity == IdentityMatching {
+		var open []string
+		for _, orphan := range s.Orphans {
+			if orphan.PR.State == PRStateOpen || orphan.PR.State == PRStateDraft {
+				open = append(open, fmt.Sprintf("%s (PR #%d)", orphan.Branch, orphan.PR.Number))
+			}
+		}
+		if len(open) > 0 {
+			return fmt.Errorf("refusing to create new PRs while open stack PRs have no matching commit: %s; a rewritten commit may have lost its mapping; use prstack link N BRANCH to reuse a PR, or close dropped PRs before syncing", strings.Join(open, ", "))
+		}
+	}
+	return nil
+}
+
+func leadingMergedPrefix(entries []StackEntry) (prefix, midStack []StackEntry) {
+	seenUnmerged := false
+	for _, e := range entries {
+		if e.PR.Number != 0 && e.PR.State == PRStateMerged {
+			if seenUnmerged {
+				midStack = append(midStack, e)
+			} else {
+				prefix = append(prefix, e)
+			}
+		} else {
+			seenUnmerged = true
+		}
+	}
+	return prefix, midStack
+}
+
+func formatMergedEntries(entries []StackEntry) string {
+	parts := make([]string, len(entries))
+	for i, e := range entries {
+		parts[i] = fmt.Sprintf("%s (PR #%d)", e.Branch, e.PR.Number)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (s *Stack) upstreamBaseRef() string {
+	if s.Remote != "" && s.Base != "" {
+		return s.Remote + "/" + s.Base
+	}
+	if s.Base != "" {
+		return s.Base
+	}
+	return "main"
+}
+
+func (runner commandRunner) hasInProgressGitOp() bool {
+	for _, name := range []string{"rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD"} {
+		r := runner.git("rev-parse", "--git-path", name)
+		if r.Code != 0 || r.Stdout == "" {
+			continue
+		}
+		p := r.Stdout
+		if !filepath.IsAbs(p) && runner.dir != "" {
+			p = filepath.Join(runner.dir, p)
+		}
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// rebasePastMerged fetches the latest upstream base and attempts a clean
+// `git rebase --onto <upstream> <lastMergedSHA>` to drop the leading merged
+// commits. On any failure or conflict, it aborts the rebase so the working
+// tree and branch remain unchanged and returns an actionable error.
+func (s *Stack) rebasePastMerged(repo string, mergedPrefix []StackEntry, o SyncOptions) (string, error) {
+	mergedDesc := formatMergedEntries(mergedPrefix)
+	baseRef := s.upstreamBaseRef()
+
+	if s.commands.hasInProgressGitOp() {
+		return "", fmt.Errorf("cannot auto-rebase onto %s to drop merged PRs (%s): a git rebase or merge is already in progress; resolve it and rebase onto %s manually",
+			baseRef, mergedDesc, baseRef)
+	}
+	if st := s.commands.git("status", "--porcelain", "--untracked-files=no"); st.Code != 0 {
+		return "", fmt.Errorf("cannot check working tree state before rebasing onto %s: %s", baseRef, st.Stderr)
+	} else if strings.TrimSpace(st.Stdout) != "" {
+		return "", fmt.Errorf("cannot auto-rebase onto %s to drop merged PRs (%s): working tree has uncommitted changes; commit or stash them and rebase onto %s manually",
+			baseRef, mergedDesc, baseRef)
+	}
+
+	if s.Remote != "" && s.Base != "" {
+		if fr := s.commands.git("fetch", s.Remote, s.Base, "--quiet"); fr.Code != 0 {
+			return "", fmt.Errorf("cannot fetch %s before auto-rebasing past merged PRs (%s): %s",
+				baseRef, mergedDesc, fr.Stderr)
+		}
+	}
+	targetRef := baseRef
+	if r := s.commands.git("rev-parse", "--verify", targetRef); r.Code != 0 {
+		if s.Base != "" && s.commands.git("rev-parse", "--verify", s.Base).Code == 0 {
+			targetRef = s.Base
+		} else {
+			return "", fmt.Errorf("cannot auto-rebase onto %s to drop merged PRs (%s): base ref not found; rebase manually",
+				baseRef, mergedDesc)
+		}
+	}
+
+	lastMergedSHA := mergedPrefix[len(mergedPrefix)-1].Commit.SHA
+	if lastMergedSHA == "" || s.commands.git("merge-base", "--is-ancestor", lastMergedSHA, "HEAD").Code != 0 {
+		return "", fmt.Errorf("cannot auto-rebase onto %s to drop merged PRs (%s): merged commit is not an ancestor of HEAD; rebase onto %s manually",
+			targetRef, mergedDesc, targetRef)
+	}
+
+	if r := s.commands.git("rebase", "--onto", targetRef, lastMergedSHA); r.Code != 0 {
+		s.commands.git("rebase", "--abort")
+		return "", fmt.Errorf("auto-rebase onto %s to drop merged PRs (%s) was not clean (aborted; branch unchanged); rebase needed: run `git rebase %s`",
+			targetRef, mergedDesc, targetRef)
+	}
+
+	o.logf("✓ rebased onto %s (dropped merged PRs: %s)", targetRef, mergedDesc)
+
+	fork, err := s.commands.findForkSHA(s.Remote, s.Base)
+	if err != nil {
+		return targetRef, fmt.Errorf("reload stack after rebase onto %s: %w", targetRef, err)
+	}
+	commits, err := s.commands.commitsSince(fork)
+	if err != nil {
+		return targetRef, fmt.Errorf("reload commits after rebase onto %s: %w", targetRef, err)
+	}
+	reloaded, err := s.commands.buildStack(commits, s.Prefix, s.Base, repo, s.identity)
+	if err != nil {
+		return targetRef, fmt.Errorf("reconcile stack after rebase onto %s: %w", targetRef, err)
+	}
+	s.Entries = reloaded.Entries
+	s.Orphans = reloaded.Orphans
+	s.forkSHA = fork
+	return targetRef, nil
+}
+
 func (s *Stack) existingOpenPRNumbers() []int {
 	var nums []int
 	seen := make(map[int]bool)
@@ -386,14 +561,21 @@ func (s *Stack) reconcileGitHubStack(repo string, plan githubStackPlan, unsuppor
 		return nil
 	}
 
+	failedByIdx := make(map[int]error, len(report.Entries))
+	for _, er := range report.Entries {
+		if er.Err != nil {
+			failedByIdx[er.Idx] = er.Err
+		}
+	}
+
+	var unmergedEntries []StackEntry
 	var finalPRs []int
-	unmergedCount := 0
-	for i, e := range s.Entries {
+	for _, e := range s.Entries {
 		if !isUnmergedEntry(e) {
 			continue
 		}
-		unmergedCount++
-		if i < len(report.Entries) && report.Entries[i].Err != nil {
+		unmergedEntries = append(unmergedEntries, e)
+		if failedByIdx[e.Idx] != nil {
 			res.Action = GitHubStackFailed
 			res.Err = fmt.Errorf("cannot update GitHub stack: entry %d failed to sync", e.Idx)
 			o.logf("")
@@ -410,6 +592,14 @@ func (s *Stack) reconcileGitHubStack(repo string, plan githubStackPlan, unsuppor
 		if e.PR.Number != 0 {
 			finalPRs = append(finalPRs, e.PR.Number)
 		}
+	}
+	unmergedCount := len(unmergedEntries)
+	if unmergedCount >= 2 && !unmergedChainValid(s.Base, unmergedEntries) {
+		res.Action = GitHubStackFailed
+		res.Err = fmt.Errorf("cannot update GitHub stack: unmerged PRs do not form a contiguous chain rooted on %s", s.Base)
+		o.logf("")
+		o.logf("⚠ skipping GitHub stack update: unmerged PRs do not form a contiguous chain rooted on %s", s.Base)
+		return res.Err
 	}
 
 	if plan.keepStack != 0 {

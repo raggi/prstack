@@ -165,6 +165,9 @@ func canKeepGitHubStack(st ghStackJSON, have []int, base string, desired []Stack
 	if !st.Open || len(have) == 0 || len(have) > len(desired) {
 		return false
 	}
+	if !unmergedChainValid(base, desired) {
+		return false
+	}
 	if st.Base.Ref != "" && st.Base.Ref != base {
 		return false
 	}
@@ -174,6 +177,24 @@ func canKeepGitHubStack(st ghStackJSON, have []int, base string, desired []Stack
 			return false
 		}
 		if e.PR.Base != "" && e.PR.Base != e.BaseBranch {
+			return false
+		}
+	}
+	return true
+}
+
+// unmergedChainValid reports whether desired forms a contiguous base-to-head
+// chain rooted on base (so GitHub will create a stack rooted on base rather
+// than on an orphaned, merged, or closed branch).
+func unmergedChainValid(base string, desired []StackEntry) bool {
+	if len(desired) == 0 {
+		return false
+	}
+	if base != "" && desired[0].BaseBranch != base {
+		return false
+	}
+	for i := 1; i < len(desired); i++ {
+		if desired[i].BaseBranch != desired[i-1].Branch {
 			return false
 		}
 	}

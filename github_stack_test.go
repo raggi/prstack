@@ -21,12 +21,13 @@ func TestPlanGitHubStack(t *testing.T) {
 	openPR := func(n int, base, wantBase string) StackEntry {
 		return StackEntry{
 			Idx:        n,
+			Branch:     fmt.Sprintf("b%d", n),
 			BaseBranch: wantBase,
 			PR:         PRInfo{Number: n, State: PRStateOpen, Base: base},
 		}
 	}
 	newEntry := func(idx int, wantBase string) StackEntry {
-		return StackEntry{Idx: idx, BaseBranch: wantBase}
+		return StackEntry{Idx: idx, Branch: fmt.Sprintf("bnew%d", idx), BaseBranch: wantBase}
 	}
 	mkStack := func(num int, open bool, baseRef string, prs ...ghStackPRJSON) ghStackJSON {
 		return ghStackJSON{
@@ -1228,5 +1229,320 @@ func TestGitHubStackReorderAndDropToSingle(t *testing.T) {
 	}
 	if st := env.readState(t); len(st.Stacks) != 0 {
 		t.Fatalf("expected 0 stacks after dropping to 1 PR, got %+v", st.Stacks)
+	}
+}
+
+func TestSyncAutoRebasesPastLeadingMergedPR(t *testing.T) {
+	const (
+		id1 = "I1111111111111111111111111111111111111111"
+		id2 = "I2222222222222222222222222222222222222222"
+		id3 = "I3333333333333333333333333333333333333333"
+	)
+	env := setupFakeGHEnv(t, "github.com/example/project")
+	env.addCommit(t, "shared.txt", "line1\n", "first", id1)
+	env.addCommit(t, "shared.txt", "line1\nline2\n", "second", id2)
+
+	// Initial sync creates #101 and #102 and stack #1.
+	s, err := Load(Options{Dir: env.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate #101 landing on origin/main with a DIFFERENT commit SHA (just like
+	// GitHub's rebase-and-merge or squash-and-merge), while GitHub retargets #102
+	// to main and the user adds commit 3 locally WITHOUT rebasing first.
+	origTopicHead := env.runner.git("rev-parse", "HEAD").Stdout
+	if r := env.runner.git("checkout", "main"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	if err := os.WriteFile(filepath.Join(env.dir, "shared.txt"), []byte("line1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if r := env.runner.git("add", "shared.txt"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	if r := env.runner.git("commit", "-m", "first (squash-merged on GitHub)"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	mergedMainSHA := env.runner.git("rev-parse", "HEAD").Stdout
+	if r := env.runner.git("push", "origin", "main"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	if r := env.runner.git("checkout", "topic"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	_ = origTopicHead
+	env.addCommit(t, "c.txt", "c\n", "third", id3)
+	preRebaseHead := env.runner.git("rev-parse", "HEAD").Stdout
+
+	mergedAt := "2026-12-09T03:30:00Z"
+	st := env.readState(t)
+	st.PRs[0].State = PRStateMerged
+	st.PRs[1].BaseRefName = "main"
+	st.Stacks[0].PullRequests[0].State = "closed"
+	st.Stacks[0].PullRequests[0].MergedAt = &mergedAt
+	if err := saveFakeGHState(env.statePath, st); err != nil {
+		t.Fatal(err)
+	}
+
+	// Load sees [1]=MERGED, [2]=OPEN (BaseBranch=main), [3]=NEW (BaseBranch=#102).
+	env.clearEvents(t)
+	s, err = Load(Options{Dir: env.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Entries) != 3 || s.Entries[0].PR.State != PRStateMerged {
+		t.Fatalf("unexpected entries: %+v", s.Entries)
+	}
+	if s.Entries[1].BaseBranch != "main" {
+		t.Fatalf("entry 2 BaseBranch = %q, want main", s.Entries[1].BaseBranch)
+	}
+	if s.Entries[2].BaseBranch != s.Entries[1].Branch {
+		t.Fatalf("entry 3 BaseBranch = %q, want %q", s.Entries[2].BaseBranch, s.Entries[1].Branch)
+	}
+
+	// DryRun logs the planned rebase and leaves local HEAD and remote untouched.
+	env.clearEvents(t)
+	var dryLogs []string
+	dryRep, err := s.Sync(SyncOptions{
+		DryRun: true,
+		Log:    func(format string, args ...any) { dryLogs = append(dryLogs, fmt.Sprintf(format, args...)) },
+	})
+	if err != nil {
+		t.Fatalf("DryRun Sync: %v", err)
+	}
+	if dryRep.RebasedOnto != "origin/main" || len(dryRep.Entries) != 2 || dryRep.GitHubStack.Action != GitHubStackExtended {
+		t.Fatalf("DryRun report = %+v", dryRep)
+	}
+	if gotHead := env.runner.git("rev-parse", "HEAD").Stdout; gotHead != preRebaseHead {
+		t.Fatalf("DryRun moved HEAD from %s to %s", preRebaseHead, gotHead)
+	}
+
+	// Real Sync auto-rebases onto origin/main, drops merged #101, pushes #102 & #103,
+	// does NOT edit merged #101 or retarget #102 off main, and extends stack #1.
+	env.clearEvents(t)
+	rep, err := s.Sync(SyncOptions{})
+	if err != nil {
+		t.Fatalf("Sync with auto-rebase: %v", err)
+	}
+	if rep.RebasedOnto != "origin/main" {
+		t.Fatalf("RebasedOnto = %q, want origin/main", rep.RebasedOnto)
+	}
+	if len(rep.Entries) != 2 || rep.Entries[0].PRNumber != 102 || rep.Entries[1].PRNumber != 103 {
+		t.Fatalf("Entries after auto-rebase = %+v", rep.Entries)
+	}
+	if rep.GitHubStack.Action != GitHubStackExtended || rep.GitHubStack.StackNumber != 1 ||
+		!reflect.DeepEqual(rep.GitHubStack.PullRequests, []int{102, 103}) {
+		t.Fatalf("GitHubStack = %+v, want extended #1 [102 103]", rep.GitHubStack)
+	}
+	// Verify local branch is now cleanly rooted on mergedMainSHA with 2 commits.
+	if parent := env.runner.git("rev-parse", "HEAD~2").Stdout; parent != mergedMainSHA {
+		t.Fatalf("HEAD~2 = %s, want mergedMainSHA %s", parent, mergedMainSHA)
+	}
+	// Verify merged PR #101 was never edited and #102 remained based on main.
+	st = env.readState(t)
+	if st.PRs[1].BaseRefName != "main" {
+		t.Fatalf("#102 base = %q, want main", st.PRs[1].BaseRefName)
+	}
+	for _, ev := range st.Events {
+		if strings.HasPrefix(ev, "pr edit #101") {
+			t.Fatalf("edited merged PR #101: %v", st.Events)
+		}
+	}
+}
+
+func TestSyncAutoRebaseConflictAbortsCleanly(t *testing.T) {
+	const (
+		id1 = "I1111111111111111111111111111111111111111"
+		id2 = "I2222222222222222222222222222222222222222"
+	)
+	env := setupFakeGHEnv(t, "github.com/example/project")
+	env.addCommit(t, "shared.txt", "line1\n", "first", id1)
+	env.addCommit(t, "shared.txt", "line1\nline2-from-topic\n", "second", id2)
+
+	s, err := Load(Options{Dir: env.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Land #101 on main PLUS a conflicting edit to shared.txt on main.
+	if r := env.runner.git("checkout", "main"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	if err := os.WriteFile(filepath.Join(env.dir, "shared.txt"), []byte("line1\nline2-from-main-conflict\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if r := env.runner.git("add", "shared.txt"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	if r := env.runner.git("commit", "-m", "first + conflicting main change"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	if r := env.runner.git("push", "origin", "main"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	if r := env.runner.git("checkout", "topic"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	headBefore := env.runner.git("rev-parse", "HEAD").Stdout
+
+	mergedAt := "2026-12-09T03:30:00Z"
+	st := env.readState(t)
+	st.PRs[0].State = PRStateMerged
+	st.PRs[1].BaseRefName = "main"
+	st.Stacks[0].PullRequests[0].State = "closed"
+	st.Stacks[0].PullRequests[0].MergedAt = &mergedAt
+	if err := saveFakeGHState(env.statePath, st); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Load(Options{Dir: env.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.clearEvents(t)
+	_, err = s.Sync(SyncOptions{})
+	if err == nil || !strings.Contains(err.Error(), "was not clean") || !strings.Contains(err.Error(), "git rebase origin/main") {
+		t.Fatalf("want conflict/rebase-needed error, got %v", err)
+	}
+	// Working tree, HEAD, and rebase state must be completely clean/restored.
+	if got := env.runner.git("rev-parse", "HEAD").Stdout; got != headBefore {
+		t.Fatalf("HEAD changed after aborted rebase: got %s, want %s", got, headBefore)
+	}
+	if env.runner.hasInProgressGitOp() {
+		t.Fatalf("rebase was not aborted cleanly")
+	}
+	if status := env.runner.git("status", "--porcelain").Stdout; status != "" {
+		t.Fatalf("working tree dirty after aborted rebase:\n%s", status)
+	}
+	if evs := env.readState(t).Events; len(evs) != 0 {
+		t.Fatalf("conflicting auto-rebase should not call gh: %v", evs)
+	}
+}
+
+func TestSyncAutoRebaseRefusesDirtyTreeAndMidStackMerged(t *testing.T) {
+	const (
+		id1 = "I1111111111111111111111111111111111111111"
+		id2 = "I2222222222222222222222222222222222222222"
+	)
+	env := setupFakeGHEnv(t, "github.com/example/project")
+	env.addCommit(t, "a.txt", "a\n", "first", id1)
+	env.addCommit(t, "b.txt", "b\n", "second", id2)
+
+	s, err := Load(Options{Dir: env.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: leading merged PR + dirty tracked working tree.
+	st := env.readState(t)
+	st.PRs[0].State = PRStateMerged
+	if err := saveFakeGHState(env.statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(env.dir, "b.txt"), []byte("uncommitted\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Load(Options{Dir: env.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.clearEvents(t)
+	if _, err := s.Sync(SyncOptions{}); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("dirty tree: want uncommitted changes error, got %v", err)
+	}
+	if evs := env.readState(t).Events; len(evs) != 0 {
+		t.Fatalf("dirty tree should not call gh: %v", evs)
+	}
+
+	// Case 2: mid-stack merged PR (#102 merged while #101 below it is still open).
+	if r := env.runner.git("checkout", "--", "b.txt"); r.Code != 0 {
+		t.Fatal(r.Stderr)
+	}
+	st = env.readState(t)
+	st.PRs[0].State = PRStateOpen
+	st.PRs[1].State = PRStateMerged
+	if err := saveFakeGHState(env.statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Load(Options{Dir: env.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.clearEvents(t)
+	if _, err := s.Sync(SyncOptions{}); err == nil || !strings.Contains(err.Error(), "above unmerged commits") {
+		t.Fatalf("mid-stack merged: want refusal error, got %v", err)
+	}
+	if evs := env.readState(t).Events; len(evs) != 0 {
+		t.Fatalf("mid-stack merged should not call gh: %v", evs)
+	}
+}
+
+func TestGitHubStackRepairsFaultyNonTrunkStackBase(t *testing.T) {
+	const (
+		id2 = "I2222222222222222222222222222222222222222"
+		id3 = "I3333333333333333333333333333333333333333"
+	)
+	env := setupFakeGHEnv(t, "github.com/example/project")
+	env.addCommit(t, "b.txt", "b\n", "second", id2)
+	env.addCommit(t, "c.txt", "c\n", "third", id3)
+
+	// Seed a faulty existing GitHub stack #9 whose root PR #102 targets a stale
+	// merged branch instead of "main".
+	b2 := "topic-22222222"
+	b3 := "topic-33333333"
+	st := env.readState(t)
+	st.PRs = []prJSON{
+		{
+			Number: 102, URL: "https://github.com/example/project/pull/102",
+			State: PRStateOpen, Title: "second", BaseRefName: "topic-11111111", HeadRefName: b2,
+			Body: Manifest{Stack: "topic", Branch: b2, PR: 102, ChangeID: id2}.Serialize(),
+		},
+		{
+			Number: 103, URL: "https://github.com/example/project/pull/103",
+			State: PRStateOpen, Title: "third", BaseRefName: b2, HeadRefName: b3,
+			Body: Manifest{Stack: "topic", Branch: b3, PR: 103, ChangeID: id3}.Serialize(),
+		},
+	}
+	st.Stacks = []fakeGHStack{{
+		Number: 9, Open: true, BaseRef: "topic-11111111",
+		PullRequests: []ghStackPRJSON{
+			{Number: 102, State: "open"},
+			{Number: 103, State: "open"},
+		},
+	}}
+	st.NextStack = 10
+	if err := saveFakeGHState(env.statePath, st); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Load(Options{Dir: env.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := s.Sync(SyncOptions{})
+	if err != nil {
+		t.Fatalf("Sync repairing faulty stack: %v", err)
+	}
+	if rep.GitHubStack.Action != GitHubStackRecreated || rep.GitHubStack.StackNumber != 10 ||
+		!reflect.DeepEqual(rep.GitHubStack.Unstacked, []int{9}) ||
+		!reflect.DeepEqual(rep.GitHubStack.PullRequests, []int{102, 103}) {
+		t.Fatalf("GitHubStack = %+v, want recreated #10 unstacked=[9] prs=[102 103]", rep.GitHubStack)
+	}
+	st = env.readState(t)
+	if len(st.Stacks) != 1 || st.Stacks[0].BaseRef != "main" {
+		t.Fatalf("recreated stack base = %+v, want main", st.Stacks)
+	}
+	if st.PRs[0].BaseRefName != "main" {
+		t.Fatalf("PR #102 base = %q, want main", st.PRs[0].BaseRefName)
 	}
 }
