@@ -10,26 +10,26 @@ import (
 // ── PR manifest ──────────────────────────────────────────────────────────────
 
 // Manifest is the machine-readable mapping between a stack entry and its
-// PR, embedded as an HTML comment in the PR body.  GitHub renders HTML
-// comments as invisible, so the PR body looks untouched to humans while
-// prstack can re-read the mapping on any clone.
+// pull request, embedded as an HTML comment in the PR body.
 type Manifest struct {
-	Stack     string // working-branch prefix this PR belongs to
-	Branch    string
-	PR        int
-	Slot      int // 1-indexed position at last sync (informational)
-	Title     string
-	Author    string
-	ChangeID  string // last-known Change-Id trailer, "" if none
-	PatchID   string // last-known patch-id of the commit
-	CommitSHA string // last-known commit SHA
+	Stack     string // working branch stack prefix
+	Branch    string // head branch name for the PR
+	PR        int    // pull request number, or 0 before creation
+	Slot      int    // 1-indexed stack position at last sync
+	Title     string // commit title at last sync
+	Author    string // commit author ("Name <email>") at last sync
+	ChangeID  string // Change-Id trailer value, or "" if absent
+	PatchID   string // stable diff patch-id, or "" if absent
+	CommitSHA string // commit SHA at last sync
 }
 
 var manifestBlockRe = regexp.MustCompile(`(?s)<!--\s*prstack v1\s*\n(.*?)-->`)
 var manifestLineRe = regexp.MustCompile(`(?m)^([a-z-]+):\s*(.*)$`)
 var manifestStripRe = regexp.MustCompile(`(?s)[ \t]*<!--\s*prstack v1\s*\n.*?-->[ \t]*(\n[ \t]*)*`)
 
-// ParseManifest extracts the prstack manifest from a PR body, if any.
+// ParseManifest extracts the prstack manifest from a PR body. It returns the
+// parsed manifest and true if a manifest comment is present, or nil and false
+// otherwise.
 func ParseManifest(body string) (*Manifest, bool) {
 	m := manifestBlockRe.FindStringSubmatch(body)
 	if m == nil {
@@ -62,8 +62,8 @@ func ParseManifest(body string) (*Manifest, bool) {
 	return man, true
 }
 
-// Serialize renders the manifest as a hidden HTML comment suitable for a
-// PR body.  Zero fields are omitted.
+// Serialize formats man as an HTML comment block suitable for embedding in
+// a PR body. Optional fields with zero values are omitted.
 func (man Manifest) Serialize() string {
 	var b strings.Builder
 	b.WriteString("<!-- prstack v1\n")
@@ -92,8 +92,8 @@ func (man Manifest) Serialize() string {
 	return b.String()
 }
 
-// StripManifest removes any prstack manifest from a PR body, returning
-// the human-visible remainder.
+// StripManifest removes any prstack manifest comment blocks from body and
+// trims surrounding whitespace.
 func StripManifest(body string) string {
 	return strings.TrimSpace(manifestStripRe.ReplaceAllString(body, ""))
 }

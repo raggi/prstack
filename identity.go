@@ -6,28 +6,28 @@ import (
 	"regexp"
 )
 
-// IdentityMode selects how commits are associated with PRs.
+// IdentityMode selects how local commits are reconciled with pull requests.
 type IdentityMode uint8
 
 const (
-	// IdentityChangeID requires a valid, unique Change-Id on every commit.
-	// PRs are matched by their full manifest Change-Id or a legacy
-	// Change-Id-derived branch name. This is the default library mode.
+	// IdentityChangeID requires a valid, unique Change-Id trailer on every
+	// commit and matches PRs only by manifest Change-Id or Change-Id-derived
+	// branch name. This is the zero value and default mode for [Load].
 	IdentityChangeID IdentityMode = iota
 
-	// IdentityMatching enables patch, history, singleton-stack, and title
-	// matching in addition to Change-Ids. Its reconciliation rules may evolve
-	// as support for user resolution improves. Callers must review flagged
-	// matches before syncing. The library does not prompt for confirmation.
+	// IdentityMatching enables reconciliation without Change-Id trailers
+	// using manifest patch-id, branch name, local amend history, singleton
+	// stack, and title-and-author heuristics. Callers should inspect
+	// [StackEntry.Flagged] before calling [Stack.Sync].
 	IdentityMatching
 )
 
 var (
-	// ErrMissingChangeID indicates that a commit has no Change-Id.
+	// ErrMissingChangeID reports that a commit has no Change-Id trailer.
 	ErrMissingChangeID = errors.New("missing Change-Id")
-	// ErrInvalidChangeID indicates that a Change-Id is not I followed by 40 hex digits.
+	// ErrInvalidChangeID reports that a Change-Id is not "I" followed by 40 hex digits.
 	ErrInvalidChangeID = errors.New("invalid Change-Id")
-	// ErrDuplicateChangeID indicates that commits or PRs share a Change-Id.
+	// ErrDuplicateChangeID reports that multiple commits or PRs share a Change-Id.
 	ErrDuplicateChangeID = errors.New("duplicate Change-Id")
 )
 
@@ -108,7 +108,7 @@ func reconcileByChangeID(commits []Commit, prefix, base string, prs map[string]p
 				return nil, fmt.Errorf("branch %s belongs to Change-Id %s, not %s", e.Branch, r.Man.ChangeID, c.ChangeID)
 			}
 			e.PR = prInfoFromJSON(r.PR)
-			e.MatchReason = MatchBranchNam
+			e.MatchReason = MatchBranchName
 		}
 		if used[e.Branch] {
 			return nil, fmt.Errorf("Change-Id-derived branch name collision: %s", e.Branch)

@@ -1,41 +1,29 @@
 // Package prstack manages a stack of GitHub pull requests with one commit
-// per PR. By default, [Load] requires a valid, unique Change-Id trailer on
-// every commit and matches PRs only by Change-Id identity.
+// per PR.
 //
-// A stack is the set of commits between the upstream base and your working
-// branch's head.  Each commit gets its own branch and PR, chained base-to-head.
-// Set [Options.Identity] to [IdentityMatching] to opt into reconciliation
-// without requiring Change-Ids. This mode uses manifests embedded as hidden
-// HTML comments in PR bodies and applies these matching rules:
+// A stack consists of the commits on a feature branch above an upstream base
+// branch. Each commit maps to its own branch and PR, chained base-to-head.
 //
-//  1. manifest change-id  (exact — used when the commit has a Change-Id trailer)
-//  2. manifest patch-id   (exact — survives clean rebase and reorder)
-//  3. legacy branch name  (exact — adopts pre-manifest stacks)
-//  4. commit history     (exact SHA or recorded local amend)
-//  5. singleton stack    (one commit and one open PR on the same stack base)
-//  6. title + author     (heuristic; flagged for review)
+// By default, [Load] uses [IdentityChangeID], which requires a valid, unique
+// Change-Id trailer on every commit and matches PRs only by Change-Id
+// identity. Set [Options.Identity] to [IdentityMatching] to reconcile commits
+// without requiring Change-Id trailers. Matching mode stores a hidden
+// [Manifest] comment in each PR body and applies these rules in order:
 //
-// Commit messages are never modified.  Existing stacks built with
-// Change-Id-derived branch names keep working (rule 3), and one Sync call
-// seeds manifests onto every PR for subsequent matching.
+//  1. Manifest Change-Id matching the commit Change-Id trailer.
+//  2. Manifest patch-id matching the commit patch-id across clean rebases and reorders.
+//  3. Legacy Change-Id or SHA-derived branch name.
+//  4. Exact commit SHA or local amend history from the worktree HEAD reflog.
+//  5. Singleton stack with one local commit and one open PR on the stack base.
+//  6. Commit title and author heuristic, marked with [StackEntry.Flagged].
 //
-// In matching mode, a one-commit stack reuses its sole open PR on the stack
-// base, even when both the title and patch have changed. Amend history for
-// larger stacks comes from the current worktree's HEAD reflog. If matching
-// remains unresolved, Sync stops before creating PRs alongside unmatched
-// open PRs. Use [Stack.Link] to resolve those mappings explicitly.
+// Local commit messages are never modified. In [IdentityMatching] mode,
+// [Stack.Sync] refuses to create new PRs while unmatched open PRs remain in
+// the stack; call [Stack.Link] to bind a commit to an existing PR explicitly.
 //
-// Typical use:
-//
-//	stack, err := prstack.Load(prstack.Options{Dir: "/path/to/repo", Prefix: "raggi/foo"})
-//	if err != nil {
-//		return err
-//	}
-//	report, err := stack.Sync(prstack.SyncOptions{})
-//
-// Commands run git and gh in [Options.Dir]. Load captures the absolute
-// directory, so later Stack operations use the same repository without
-// changing the process working directory.
+// All git and gh commands run in [Options.Dir]. [Load] captures the absolute
+// directory path so later [Stack] methods operate on the same repository
+// without changing the process working directory.
 package prstack
 
 import (
@@ -47,40 +35,51 @@ import (
 
 // ── options ───────────────────────────────────────────────────────────────────
 
-// Options configures stack resolution. Repository settings fall back to
-// git config (prstack.*) and then to defaults as documented on each field.
+// Options configures [Load]. Repository settings fall back to git config
+// keys under prstack.* using standard git config precedence, and then to the
+// defaults documented on each field.
 type Options struct {
-	// Dir is the directory in which git and gh commands run. Empty uses the
-	// current working directory. Load captures an absolute path for all
-	// subsequent Stack operations. This option is not read from git config.
+	// Dir is the working tree directory in which git and gh commands run.
+	// An empty value uses the current working directory. Load captures the
+	// resolved absolute path for all subsequent [Stack] operations. Dir is
+	// not read from git config.
 	Dir string
-	// Identity selects commit-to-PR reconciliation. The default,
-	// IdentityChangeID, requires Change-Id trailers and uses no patch or
-	// title heuristics. IdentityMatching explicitly enables matching without
-	// Change-Ids. This option is not read from git config.
+
+	// Identity selects how commits are reconciled with PRs. The default,
+	// [IdentityChangeID], requires Change-Id trailers and uses no patch or
+	// title heuristics. [IdentityMatching] enables reconciliation without
+	// Change-Id trailers. Identity is not read from git config.
 	Identity IdentityMode
-	// Base is the upstream base branch. Empty: `prstack.base`, then the
-	// remote default branch (`refs/remotes/<remote>/HEAD`, or a bare
-	// common repository's `HEAD`), then "main".
+
+	// Base is the upstream base branch. When empty, Load checks
+	// prstack.base, then refs/remotes/<remote>/HEAD, then a bare common
+	// repository's HEAD, and finally falls back to "main".
 	Base string
-	// Remote is the git remote to push to.  Empty: `prstack.remote`,
-	// then "origin" if present, else the first remote.
+
+	// Remote is the git remote to fetch from and push to. When empty, Load
+	// checks prstack.remote, then uses "origin" if present, or otherwise
+	// the first configured remote.
 	Remote string
-	// Prefix is the working branch / stack prefix.  Empty: `prstack.prefix`,
-	// then the current branch.
+
+	// Prefix is the stack branch prefix. When empty, Load checks
+	// prstack.prefix and then uses the current branch name.
 	Prefix string
-	// Draft controls whether new PRs are created as drafts.  Nil:
-	// `prstack.draft`, then true.
+
+	// Draft reports whether [Stack.Sync] creates new PRs as drafts. When
+	// nil, Load checks prstack.draft and defaults to true.
 	Draft *bool
-	// StripChangeID controls whether Sync rewrites pushed commits in Git's
-	// object store to remove Change-Id trailers without modifying the local
-	// branch or working tree. Nil: `prstack.push.strip-commit-id`, then false.
+
+	// StripChangeID reports whether [Stack.Sync] strips Change-Id trailers
+	// from pushed commits in Git's object store without modifying the local
+	// branch or working tree. When nil, Load checks
+	// prstack.push.strip-commit-id and defaults to false.
 	StripChangeID *bool
-	// GitHubStack controls whether Sync maintains unmerged stack PRs in a
-	// native GitHub pull request stack via the GitHub Stacks REST API. When
-	// false, Sync removes any existing GitHub stack containing the stack's
-	// PRs and does not create or extend one. Nil: `prstack.github-stack`,
-	// then true.
+
+	// GitHubStack reports whether [Stack.Sync] maintains unmerged stack PRs
+	// in a native GitHub pull request stack via the GitHub Stacks REST API.
+	// When false, Sync unstacks any existing GitHub stack containing the
+	// stack's PRs and does not create or extend one. When nil, Load checks
+	// prstack.github-stack and defaults to true.
 	GitHubStack *bool
 }
 
@@ -129,7 +128,7 @@ func (runner commandRunner) resolveGitHubStack(flagVal *bool) bool {
 
 // ── data types ────────────────────────────────────────────────────────────────
 
-// PR state values as used in StackEntry.PR.State and Orphan.PR.State.
+// PR state values used in [PRInfo.State] and [EntryResult.PRState].
 const (
 	PRStateOpen   = "OPEN"
 	PRStateDraft  = "DRAFT"
@@ -137,62 +136,65 @@ const (
 	PRStateClosed = "CLOSED"
 )
 
-// Commit represents a single commit in the stack.
+// Commit represents a single local commit in a stack.
 type Commit struct {
 	SHA      string
 	Title    string // first line of the commit message
-	Body     string // everything after the first blank line
+	Body     string // trimmed commit message after the first newline, including trailers
 	Author   string // "Name <email>"
-	ChangeID string // full "I<40hex>" value, or "" if absent
-	PatchID  string // stable hash of the commit diff, or "" if unset
+	ChangeID string // full "I<40hex>" trailer value, or "" if absent
+	PatchID  string // stable hash of the commit diff, or "" if empty or unavailable
 }
 
-// PRInfo describes a PR as recorded on GitHub.
+// PRInfo describes a pull request as recorded on GitHub.
 type PRInfo struct {
 	Number int
 	URL    string
-	State  string // OPEN, DRAFT, MERGED, CLOSED
+	State  string // one of PRStateOpen, PRStateDraft, PRStateMerged, or PRStateClosed
 	Title  string
-	Base   string // base branch as currently recorded on GitHub
-	// Manifest is the prstack manifest parsed from the PR body, if any.
+	Base   string // base branch currently recorded on GitHub
+	// Manifest is the prstack manifest parsed from the PR body, or nil if absent.
 	Manifest *Manifest
 }
 
-// StackEntry is one slot in the stack — one commit, one branch, one PR.
+// StackEntry pairs one local commit with its target branch, PR base branch,
+// and matched pull request.
 type StackEntry struct {
-	Idx         int // 1-indexed (1 = oldest, closest to base)
+	Idx         int // 1-indexed position in the stack, oldest commit first
 	Commit      Commit
-	Branch      string // branch for this commit
-	BaseBranch  string // PR target on GitHub (previous entry's branch, or the stack base)
-	PR          PRInfo // zero value if no PR
-	MatchReason string // change-id | patch-id | branch-name | history | stack | title | new
-	Flagged     bool   // heuristic match — verify before trusting
+	Branch      string // remote and local branch name for this commit
+	BaseBranch  string // desired PR base branch on GitHub
+	PR          PRInfo // zero value when no PR is matched
+	MatchReason string // one of the Match* constants
+	Flagged     bool   // true when matched by heuristic (MatchTitle)
 }
 
-// MatchReason values reported in StackEntry.MatchReason.
+// MatchReason values reported in [StackEntry.MatchReason] and
+// [EntryResult.MatchReason].
 const (
-	MatchChangeID  = "change-id"   // exact: manifest change-id == commit Change-Id trailer
-	MatchPatchID   = "patch-id"    // exact: manifest patch-id == commit patch-id
-	MatchBranchNam = "branch-name" // exact: legacy Change-Id/SHA-derived branch name
-	MatchHistory   = "history"     // commit SHA or local amend history
-	MatchStack     = "stack"       // sole commit and sole open PR on the stack base
-	MatchTitle     = "title"       // heuristic: title (+author); catches amends
-	MatchNew       = "new"         // no match; Sync mints a fresh branch + PR
+	MatchChangeID   = "change-id"   // manifest Change-Id matched the commit Change-Id trailer
+	MatchPatchID    = "patch-id"    // manifest patch-id matched the commit patch-id
+	MatchBranchName = "branch-name" // legacy Change-Id or SHA-derived branch name matched
+	MatchHistory    = "history"     // exact commit SHA or local amend reflog history matched
+	MatchStack      = "stack"       // sole commit matched the sole open PR on the stack base
+	MatchTitle      = "title"       // heuristic match on commit title and author
+	MatchManual     = "manual"      // bound explicitly by Stack.Link
+	MatchNew        = "new"         // no existing PR matched; Sync creates a new branch and PR
 )
 
-// Orphan is a stack branch/PR whose commit no longer exists in the stack
-// (squash-merged, dropped, or superseded by a rewritten commit).
+// Orphan describes a stack PR whose commit is no longer present in the local
+// branch.
 type Orphan struct {
 	Branch string
 	PR     PRInfo
 }
 
 // Stack is the reconciled state of one working branch. It retains the
-// directory and identity mode selected by [Load].
+// directory and [IdentityMode] captured by [Load].
 type Stack struct {
-	Prefix        string // working-branch prefix
+	Prefix        string // working branch stack prefix
 	Base          string // upstream base branch
-	Remote        string // git remote
+	Remote        string // git remote name
 	Draft         bool   // whether Sync creates new PRs as drafts
 	StripChangeID bool   // whether Sync strips Change-Id trailers from pushed commits
 	GitHubStack   bool   // whether Sync maintains a native GitHub pull request stack
@@ -204,12 +206,14 @@ type Stack struct {
 	commands      commandRunner
 }
 
-// Repository returns the resolved GitHub repository identifier (host/owner/repo).
+// Repository returns the resolved GitHub repository identifier in
+// "host/owner/repo" form.
 func (s *Stack) Repository() string {
 	return s.repo
 }
 
-// Entry returns stack entry n (1-indexed, oldest first).
+// Entry returns the 1-indexed stack entry n, where 1 is the oldest commit
+// closest to the base branch. It returns an error if n is out of range.
 func (s *Stack) Entry(n int) (*StackEntry, error) {
 	if n < 1 || n > len(s.Entries) {
 		return nil, fmt.Errorf("index %d out of range (stack has %d entries)", n, len(s.Entries))
@@ -219,14 +223,15 @@ func (s *Stack) Entry(n int) (*StackEntry, error) {
 
 // ── loading ───────────────────────────────────────────────────────────────────
 
-// Load resolves options against git config and repository state, then
-// reconciles the local commits against the stack's existing PRs.  It hits
-// the network once (one `gh pr list`) plus a `git fetch` of the base branch.
+// Load resolves opts against git config and repository state, fetches the
+// upstream base branch, queries existing stack PRs once via gh, and
+// reconciles local commits against those PRs.
 //
-// Options.Dir must identify a git working tree checked out to a non-base branch.
-// The default identity mode rejects missing, invalid, or duplicate Change-Ids
-// before querying PRs. Identity errors wrap [ErrMissingChangeID],
-// [ErrInvalidChangeID], or [ErrDuplicateChangeID].
+// Options.Dir must identify a git working tree checked out to a non-base
+// branch (not detached HEAD, main, master, trunk, or the resolved Base). In
+// [IdentityChangeID] mode, Load validates all local commits before querying
+// GitHub and returns an error wrapping [ErrMissingChangeID],
+// [ErrInvalidChangeID], or [ErrDuplicateChangeID] on failure.
 func Load(opts Options) (*Stack, error) {
 	if err := opts.Identity.validate(); err != nil {
 		return nil, err
@@ -475,17 +480,17 @@ func (runner commandRunner) gitConfig(key string) string {
 
 // ── PR lookup ─────────────────────────────────────────────────────────────────
 
-// ListPRs returns every PR (any state) whose head branch belongs to the
-// stack with the given prefix, with its manifest parsed if present.  This
-// is the remote half of the stack state; combine with local commits via
-// Load for full reconciliation. ListPRs uses the current working directory;
-// use [ListPRsIn] to select a different directory.
+// ListPRs returns every PR in any state whose head branch starts with
+// prefix+"-", sorted by head branch name, with each PR's [Manifest] parsed
+// if present. ListPRs runs in the current working directory; use [ListPRsIn]
+// to query another repository directory.
 func ListPRs(prefix string) ([]PRInfo, error) {
 	return ListPRsIn("", prefix)
 }
 
-// ListPRsIn lists the stack PRs in dir using that repository's remote
-// configuration. Empty dir uses the current working directory.
+// ListPRsIn returns every PR in any state whose head branch starts with
+// prefix+"-" in the repository at dir, sorted by head branch name. An empty
+// dir uses the current working directory.
 func ListPRsIn(dir, prefix string) ([]PRInfo, error) {
 	runner, err := newCommandRunner(dir)
 	if err != nil {
@@ -574,7 +579,7 @@ func reconcile(commits []Commit, prefix, base string, prs map[string]prRecord, h
 		{MatchPatchID, func(c Commit, _ string, r prRecord) bool {
 			return c.PatchID != "" && r.Man != nil && r.Man.PatchID == c.PatchID
 		}},
-		{MatchBranchNam, func(c Commit, br string, _ prRecord) bool {
+		{MatchBranchName, func(c Commit, br string, _ prRecord) bool {
 			return br == branchName(prefix, c)
 		}},
 		{MatchHistory, func(c Commit, br string, r prRecord) bool {

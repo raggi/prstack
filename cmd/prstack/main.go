@@ -1,9 +1,10 @@
-// prstack — manage a stack of GitHub pull requests.
+// Command prstack manages a stack of GitHub pull requests with one commit per
+// PR.
 //
-// Each commit in your local branch (rebased on origin/main) becomes its own
-// PR.  Commits are tracked across rebases/amends/reorders WITHOUT requiring
-// Gerrit-style Change-Id trailers; see the prstack package for the matching
-// rules.  This binary is a thin convenience wrapper over the library.
+// Each commit on the current feature branch above the upstream base becomes
+// its own branch and PR, chained base-to-head. Commits are reconciled across
+// rebases, amends, and reorders without requiring Change-Id trailers using
+// [github.com/raggi/prstack.IdentityMatching].
 //
 // Usage:
 //
@@ -14,11 +15,11 @@
 //	prstack link N BRANCH       manually bind commit N to an existing branch/PR
 //	prstack clean [--dry-run]   delete branches for merged/closed PRs
 //
-// Flags work before or after the command. Git config (`prstack.base`,
-// `prstack.remote`, `prstack.prefix`, `prstack.draft`,
-// `prstack.push.strip-commit-id`, `prstack.github-stack`) is checked between
-// flags and defaults using standard git config precedence (`--worktree`,
-// `--local`, `--global`, `--system`).
+// Flags are accepted before or after the command. Git config keys
+// (prstack.base, prstack.remote, prstack.prefix, prstack.draft,
+// prstack.push.strip-commit-id, prstack.github-stack) are checked between
+// flags and defaults using standard git config precedence (--worktree,
+// --local, --global, --system).
 package main
 
 import (

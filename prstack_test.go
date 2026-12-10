@@ -114,7 +114,7 @@ func TestReconcile(t *testing.T) {
 	}{
 		{1, prefix + "-deadbeef", MatchPatchID, 2},
 		{2, prefix + "-11111111", MatchChangeID, 1},
-		{3, prefix + "-a96cf267", MatchBranchNam, 3},
+		{3, prefix + "-a96cf267", MatchBranchName, 3},
 	}
 	for _, c := range cases {
 		e := stack.Entries[c.idx-1]

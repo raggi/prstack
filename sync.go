@@ -12,14 +12,13 @@ import (
 
 // ── sync ──────────────────────────────────────────────────────────────────────
 
-// SyncOptions controls a Sync run.
+// SyncOptions configures [Stack.Sync].
 type SyncOptions struct {
-	// DryRun plans every action (push, PR create/edit) but executes none.
+	// DryRun plans all rebase, push, PR, and GitHub stack actions without
+	// modifying local branches, remote refs, or GitHub PRs.
 	DryRun bool
-	// Log, if set, receives streaming progress lines while Sync runs
-	// (one line per format call, no trailing newline).  Use it to render
-	// progress as it happens; inspect the returned SyncReport afterwards
-	// for structured results.
+	// Log, if non-nil, receives streaming progress lines without trailing
+	// newlines while Sync runs.
 	Log func(format string, args ...any)
 }
 
@@ -29,66 +28,88 @@ func (o SyncOptions) logf(format string, args ...any) {
 	}
 }
 
-// SyncAction describes what Sync did (or, in DryRun, would do) per entry.
+// SyncAction describes the outcome recorded on an [EntryResult] by [Stack.Sync].
 type SyncAction string
 
 const (
-	ActionPushed    SyncAction = "pushed"     // branch pushed (PR existed or not yet created)
-	ActionPRCreated SyncAction = "pr-created" // PR created
-	ActionPRUpdated SyncAction = "pr-updated" // PR title/body/base updated
-	ActionFailed    SyncAction = "failed"     // entry skipped after an error; see Err
+	// ActionPushed indicates a branch was pushed without a subsequent PR
+	// create or edit. Sync currently always creates, updates, or fails a PR
+	// after pushing.
+	ActionPushed SyncAction = "pushed"
+	// ActionPRCreated indicates a branch was pushed and a new PR was created.
+	ActionPRCreated SyncAction = "pr-created"
+	// ActionPRUpdated indicates a branch was pushed and an existing PR was updated.
+	ActionPRUpdated SyncAction = "pr-updated"
+	// ActionFailed indicates pushing or updating the PR failed; see [EntryResult.Err].
+	ActionFailed SyncAction = "failed"
 )
 
-// EntryResult is the outcome of syncing one stack entry.
+// EntryResult records the outcome of syncing one [StackEntry].
 type EntryResult struct {
 	Idx         int
 	Commit      Commit
-	PushedSHA   string // commit SHA pushed to Branch (differs from Commit.SHA when StripChangeID rewrites commits)
+	PushedSHA   string // commit SHA pushed to Branch; differs from Commit.SHA when StripChangeID rewrites commits
 	Branch      string
 	BaseBranch  string
 	Action      SyncAction
-	PRNumber    int    // 0 if none
-	PRURL       string // "" if none
-	PRState     string
-	MatchReason string
+	PRNumber    int    // 0 if no PR exists
+	PRURL       string // empty if no PR exists
+	PRState     string // one of the PRState* constants, or empty if no PR exists
+	MatchReason string // one of the Match* constants
 	Flagged     bool
-	Err         error // set when Action == ActionFailed
+	Err         error // non-nil when Action is ActionFailed
 }
 
-// SyncReport is the outcome of a Sync run.
+// SyncReport summarizes the outcome of [Stack.Sync].
 type SyncReport struct {
-	// DryRun is true when no actions were executed.
+	// DryRun reports whether remote and local mutations were skipped because
+	// [SyncOptions.DryRun] was set.
 	DryRun bool
-	// Entries holds one EntryResult per stack entry, in stack order.
+	// Entries holds one [EntryResult] per synced stack entry, in stack order.
 	Entries []EntryResult
-	// Orphans are the stack PRs matched by no local commit.  Sync never
-	// touches them; see Clean, Link, or close them yourself.
+	// Orphans lists stack PRs matched by no local commit. Sync leaves them
+	// untouched.
 	Orphans []Orphan
-	// RebasedOnto is the upstream ref (for example, "origin/main") when Sync
-	// rebased the local branch to drop leading commits whose PRs already merged.
+	// RebasedOnto is the upstream ref (such as "origin/main") onto which Sync
+	// rebased (or in DryRun, would rebase) the local branch to drop leading
+	// commits whose PRs already merged.
 	RebasedOnto string
 	// GitHubStack records the outcome of reconciling GitHub's native pull
-	// request stack (creating, extending, recreating, or unstacking).
+	// request stack.
 	GitHubStack GitHubStackResult
 }
 
-// Sync pushes every entry's branch to the remote and creates or updates its
-// PR, rewriting the hidden manifest so future syncs match exactly.  Each
-// entry's PR base is chained to the branch below it.
+// Sync pushes each stack entry's branch to the remote, creates or updates its
+// pull request with a refreshed [Manifest] comment, and chains each PR's base
+// branch to the entry below it. Sync updates s.Entries in place with created
+// PR metadata and updated base branches.
 //
-// When [Stack.GitHubStack] is true (the default from [Load]), Sync also
-// maintains unmerged entries in a native GitHub pull request stack: pure
-// updates and top appends preserve the existing stack, while structural
-// changes (insert, split, reorder, drop, or base change) unstack before
-// pushing and retargeting, then recreate the stack. When [Stack.GitHubStack]
-// is false, Sync unstacks any existing GitHub stack containing this stack's
-// PRs and does not create or extend one.
+// Sync validates commit identities and preflight checks before modifying
+// local or remote state. In [IdentityMatching] mode, Sync refuses to create
+// new PRs while unmatched open or draft stack PRs exist; call [Stack.Link]
+// to bind an existing PR or close dropped PRs first.
 //
-// Sync revalidates commit identities before making any changes. In matching
-// mode it also rejects new entries alongside unmatched open PRs. Use
-// [Stack.Link] to recover a lost mapping, or close dropped PRs.
-// Per-entry failures are recorded in EntryResult.Err and do not abort the
-// run. The returned error reports preflight or GitHub stack failures.
+// If a leading prefix of local commits matches already-merged PRs, Sync
+// fetches the upstream base and runs a clean git rebase --onto to drop those
+// commits before reloading s.Entries and s.Orphans and proceeding. Sync
+// returns an error without modifying remote state if a merged PR appears
+// above unmerged commits, if a git operation is already in progress, if the
+// working tree has tracked uncommitted changes, or if the rebase conflicts
+// (in which case the rebase is aborted).
+//
+// When [Stack.GitHubStack] is true, Sync maintains unmerged entries in a
+// native GitHub pull request stack. In-place updates and top appends keep or
+// extend the existing stack, while structural changes unstack before pushing
+// and retargeting and then recreate the stack when at least two unmerged PRs
+// remain. When [Stack.GitHubStack] is false, Sync unstacks any existing
+// GitHub stack containing the stack's PRs. If the repository returns HTTP 404
+// for the Stacks API, Sync records [GitHubStackUnsupported] and succeeds.
+//
+// Per-entry push and PR failures are recorded in [EntryResult.Err] with
+// [ActionFailed] and do not abort remaining entries. The returned error
+// reports preflight, auto-rebase, or GitHub stack failures; when a GitHub
+// stack operation fails, Sync may return both a partial [*SyncReport] and a
+// non-nil error.
 func (s *Stack) Sync(o SyncOptions) (*SyncReport, error) {
 	if err := s.validateIdentity(); err != nil {
 		return nil, err

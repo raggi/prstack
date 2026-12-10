@@ -98,7 +98,7 @@ func TestReconcileByChangeIDReorderAndLegacy(t *testing.T) {
 	if stack.identity != IdentityChangeID || len(stack.Orphans) != 0 {
 		t.Fatalf("unexpected stack: %+v", stack)
 	}
-	if e := stack.Entries[0]; e.PR.Number != 2 || e.MatchReason != MatchBranchNam || e.BaseBranch != "main" || e.Flagged {
+	if e := stack.Entries[0]; e.PR.Number != 2 || e.MatchReason != MatchBranchName || e.BaseBranch != "main" || e.Flagged {
 		t.Fatalf("legacy ID match: %+v", e)
 	}
 	if e := stack.Entries[1]; e.PR.Number != 1 || e.MatchReason != MatchChangeID || e.BaseBranch != "topic-22222222" || e.Flagged {

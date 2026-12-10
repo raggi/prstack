@@ -7,8 +7,8 @@ import (
 
 // ── checkout ──────────────────────────────────────────────────────────────────
 
-// Checkout creates entry n's local branch if needed (at the entry's
-// commit) and runs `git checkout` on it, inheriting the terminal.
+// Checkout creates entry n's local branch at the entry's commit if it does
+// not exist, then runs git checkout with inherited standard streams.
 func (s *Stack) Checkout(n int) error {
 	if err := s.validateIdentity(); err != nil {
 		return err
@@ -27,8 +27,9 @@ func (s *Stack) Checkout(n int) error {
 
 // ── open ──────────────────────────────────────────────────────────────────────
 
-// Open opens entry n's PR in a browser via `gh pr view --web`, inheriting
-// the terminal.
+// Open opens entry n's pull request in a browser via gh pr view --web with
+// inherited standard streams. It returns an error if n is out of range or
+// has no associated PR.
 func (s *Stack) Open(n int) error {
 	entry, err := s.Entry(n)
 	if err != nil {
@@ -46,13 +47,13 @@ func (s *Stack) Open(n int) error {
 
 // ── link ──────────────────────────────────────────────────────────────────────
 
-// Link manually binds entry n to an existing stack branch/PR and persists
-// the binding by writing the entry's commit SHA, change-id, patch-id, title,
-// and author into that PR's manifest for subsequent matching.
+// Link binds 1-indexed entry n to an existing open stack PR identified by
+// branch and persists the mapping into that PR's body manifest via gh pr edit.
+// It updates s.Entries (setting MatchReason to [MatchManual], clearing
+// Flagged, and updating the next entry's BaseBranch) and s.Orphans in place.
 //
-// Use it when reconciliation guesses wrong — e.g. after a commit was
-// rewritten so heavily that neither patch-id nor title matches — or to
-// adopt an orphaned PR. Link requires [IdentityMatching] mode.
+// Link requires [IdentityMatching] mode and returns an error if branch has
+// no open PR, is already bound to another entry, or is merged or closed.
 func (s *Stack) Link(n int, branch string) error {
 	if err := s.validateIdentity(); err != nil {
 		return err
@@ -118,7 +119,7 @@ func (s *Stack) Link(n int, branch string) error {
 	s.Orphans = orphans
 	entry.Branch = branch
 	entry.PR = prInfoFromJSON(rec.PR)
-	entry.MatchReason = "manual"
+	entry.MatchReason = MatchManual
 	entry.Flagged = false
 	if n < len(s.Entries) {
 		s.Entries[n].BaseBranch = branch
@@ -128,11 +129,11 @@ func (s *Stack) Link(n int, branch string) error {
 
 // ── clean ─────────────────────────────────────────────────────────────────────
 
-// CleanOptions controls a Clean run.
+// CleanOptions configures [Stack.Clean].
 type CleanOptions struct {
-	// DryRun plans deletions but executes none.
+	// DryRun plans branch deletions without deleting local or remote branches.
 	DryRun bool
-	// Log, if set, receives streaming progress lines.
+	// Log, if non-nil, receives formatted progress lines without trailing newlines.
 	Log func(format string, args ...any)
 }
 
@@ -142,28 +143,28 @@ func (o CleanOptions) logf(format string, args ...any) {
 	}
 }
 
-// CleanRemoval records one branch deletion attempted by Clean.
+// CleanRemoval records one branch deletion attempted by [Stack.Clean].
 type CleanRemoval struct {
 	Branch string
-	Ref    string // e.g. "#12 MERGED (orphaned)"
-	Err    error  // deletion failure, if any
+	Ref    string // human-readable PR summary such as "#12 MERGED (orphaned)"
+	Err    error  // non-nil if local or remote branch deletion failed
 }
 
-// CleanReport is the outcome of a Clean run.
+// CleanReport summarizes the outcome of [Stack.Clean].
 type CleanReport struct {
-	// Removed lists every branch deletion attempted (see Err per entry).
+	// Removed lists every branch deletion attempted.
 	Removed []CleanRemoval
-	// OpenOrphans are orphaned branches whose PRs are still open; Clean
-	// leaves them alone.  Close them, or Link them if they were mis-matched.
+	// OpenOrphans lists orphaned branches whose PRs remain open or draft.
+	// Clean leaves those branches untouched.
 	OpenOrphans []Orphan
-	// DryRun is true when no actions were executed.
+	// DryRun reports whether deletions were skipped because [CleanOptions.DryRun] was set.
 	DryRun bool
 }
 
-// Clean deletes the branches of merged/closed stack PRs, both locally and
-// on the remote: current entries whose PRs were merged/closed, and
-// orphaned branches (commit gone from the stack).  Orphaned branches whose
-// PRs are still open are reported, not deleted.
+// Clean deletes local and remote branches for stack entries and orphans whose
+// PRs are merged or closed. Orphaned branches whose PRs remain open or draft
+// are left untouched and reported in [CleanReport.OpenOrphans]. Per-branch
+// deletion failures are recorded on each [CleanRemoval.Err].
 func (s *Stack) Clean(o CleanOptions) (*CleanReport, error) {
 	if err := s.validateIdentity(); err != nil {
 		return nil, err

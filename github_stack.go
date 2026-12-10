@@ -11,40 +11,40 @@ import (
 
 // ── GitHub native stack types ─────────────────────────────────────────────────
 
-// GitHubStackAction describes what Sync did (or, in DryRun, would do) to the
-// native GitHub pull request stack.
+// GitHubStackAction describes what [Stack.Sync] did, or in dry-run mode would
+// do, to the native GitHub pull request stack.
 type GitHubStackAction string
 
 const (
-	// GitHubStackNone means no native GitHub stack action was needed (for
-	// example, fewer than two unmerged PRs and no existing stack, or GitHub
-	// stacks disabled with nothing to unstack).
+	// GitHubStackNone indicates no native GitHub stack action was needed,
+	// such as fewer than two unmerged PRs with no existing stack, or stacks
+	// disabled with nothing to unstack.
 	GitHubStackNone GitHubStackAction = ""
-	// GitHubStackUnchanged means an existing GitHub stack already matched.
+	// GitHubStackUnchanged indicates an existing GitHub stack already matched.
 	GitHubStackUnchanged GitHubStackAction = "unchanged"
-	// GitHubStackCreated means Sync created a new GitHub stack.
+	// GitHubStackCreated indicates Sync created a new GitHub stack.
 	GitHubStackCreated GitHubStackAction = "created"
-	// GitHubStackExtended means Sync appended PRs onto an existing GitHub stack.
+	// GitHubStackExtended indicates Sync appended PRs to an existing GitHub stack.
 	GitHubStackExtended GitHubStackAction = "extended"
-	// GitHubStackRecreated means Sync unstacked existing stack(s) and created a new one.
+	// GitHubStackRecreated indicates Sync unstacked existing stack(s) and created a new one.
 	GitHubStackRecreated GitHubStackAction = "recreated"
-	// GitHubStackUnstacked means Sync removed existing GitHub stack(s) without creating a new one.
+	// GitHubStackUnstacked indicates Sync unstacked existing stack(s) without creating a new one.
 	GitHubStackUnstacked GitHubStackAction = "unstacked"
-	// GitHubStackUnsupported means the repository or host returned 404 for the Stacks API.
+	// GitHubStackUnsupported indicates the repository or host returned HTTP 404 for the Stacks API.
 	GitHubStackUnsupported GitHubStackAction = "unsupported"
-	// GitHubStackFailed means a GitHub Stacks API operation failed (see Err).
+	// GitHubStackFailed indicates a GitHub Stacks API operation failed; see [GitHubStackResult.Err].
 	GitHubStackFailed GitHubStackAction = "failed"
 )
 
 // GitHubStackResult records the outcome of reconciling GitHub's native pull
-// request stack during Sync.
+// request stack during [Stack.Sync].
 type GitHubStackResult struct {
 	Action       GitHubStackAction
-	StackNumber  int    // active GitHub stack number after Sync, or 0 if none/dry-run
-	StackURL     string // web URL for the active GitHub stack, or "" if none
+	StackNumber  int    // active GitHub stack number after Sync, or 0 if none or dry-run create
+	StackURL     string // web URL for the active GitHub stack, or empty if none
 	Unstacked    []int  // GitHub stack numbers unstacked during Sync
-	PullRequests []int  // unmerged PR numbers in the stack (bottom to top)
-	Err          error
+	PullRequests []int  // unmerged PR numbers in the stack, bottom to top
+	Err          error  // non-nil when Action is GitHubStackFailed
 }
 
 func githubStackURL(repo string, number int) string {
