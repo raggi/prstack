@@ -59,7 +59,9 @@ type Options struct {
 	// title heuristics. IdentityMatching explicitly enables matching without
 	// Change-Ids. This option is not read from git config.
 	Identity IdentityMode
-	// Base is the upstream base branch.  Empty: `prstack.base`, then "main".
+	// Base is the upstream base branch. Empty: `prstack.base`, then the
+	// remote default branch (`refs/remotes/<remote>/HEAD`, or a bare
+	// common repository's `HEAD`), then "main".
 	Base string
 	// Remote is the git remote to push to.  Empty: `prstack.remote`,
 	// then "origin" if present, else the first remote.
@@ -245,9 +247,14 @@ func Load(opts Options) (*Stack, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, err := runner.resolveStr(opts.Base, "base", func() (string, error) { return "main", nil })
+	base, err := runner.resolveStr(opts.Base, "base", func() (string, error) {
+		return runner.detectBase(remote)
+	})
 	if err != nil {
 		return nil, err
+	}
+	if branch == base {
+		return nil, fmt.Errorf("on branch %q — checkout a feature branch first", branch)
 	}
 	prefix, err := runner.resolveStr(opts.Prefix, "prefix", func() (string, error) { return branch, nil })
 	if err != nil {
@@ -313,6 +320,30 @@ func (runner commandRunner) detectRemote() (string, error) {
 		return lines[0], nil
 	}
 	return "", fmt.Errorf("no git remotes configured")
+}
+
+func (runner commandRunner) detectBase(remote string) (string, error) {
+	if remote != "" {
+		if r := runner.git("symbolic-ref", "-q", "refs/remotes/"+remote+"/HEAD"); r.Code == 0 {
+			if branch, ok := strings.CutPrefix(strings.TrimSpace(r.Stdout), "refs/remotes/"+remote+"/"); ok && branch != "" {
+				return branch, nil
+			}
+		}
+	}
+	if r := runner.git("rev-parse", "--git-common-dir"); r.Code == 0 {
+		if common := strings.TrimSpace(r.Stdout); common != "" {
+			if bare := runner.git("--git-dir="+common, "rev-parse", "--is-bare-repository"); bare.Code == 0 && strings.TrimSpace(bare.Stdout) == "true" {
+				if head := runner.git("--git-dir="+common, "symbolic-ref", "-q", "HEAD"); head.Code == 0 {
+					if branch, ok := strings.CutPrefix(strings.TrimSpace(head.Stdout), "refs/heads/"); ok && branch != "" {
+						if runner.remoteBranchExists(remote, branch) || runner.localBranchExists(branch) {
+							return branch, nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return "main", nil
 }
 
 func (runner commandRunner) findForkSHA(remote, base string) (string, error) {
@@ -435,8 +466,11 @@ func branchName(prefix string, c Commit) string {
 // ── git config ────────────────────────────────────────────────────────────────
 
 func (runner commandRunner) gitConfig(key string) string {
-	r := runner.git("config", "--local", "prstack."+key)
-	return r.Stdout // empty string if not set
+	r := runner.git("config", "--get", "prstack."+key)
+	if r.Code != 0 {
+		return ""
+	}
+	return strings.TrimSpace(r.Stdout)
 }
 
 // ── PR lookup ─────────────────────────────────────────────────────────────────

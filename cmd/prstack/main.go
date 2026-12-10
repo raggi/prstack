@@ -14,13 +14,15 @@
 //	prstack link N BRANCH       manually bind commit N to an existing branch/PR
 //	prstack clean [--dry-run]   delete branches for merged/closed PRs
 //
-// Flags work before or after the command.  Per-repo git config
-// (`prstack.base`, `prstack.remote`, `prstack.prefix`, `prstack.draft`,
+// Flags work before or after the command. Git config (`prstack.base`,
+// `prstack.remote`, `prstack.prefix`, `prstack.draft`,
 // `prstack.push.strip-commit-id`, `prstack.github-stack`) is checked between
-// flags and defaults.
+// flags and defaults using standard git config precedence (`--worktree`,
+// `--local`, `--global`, `--system`).
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -200,17 +202,25 @@ commands:
   clean               delete branches for merged/closed PRs
 
 flags:
-  --base BRANCH       upstream base branch (default: main)
-  --remote NAME      git remote (default: origin)
-  --prefix PFX        branch prefix (default: current branch)
-  --draft             new PRs as draft [default]
-  --no-draft          new PRs as ready
-  --strip-change-id   strip Change-Id trailers from pushed commits
+  --base BRANCH        upstream base branch (default: prstack.base, remote HEAD, or main)
+  --remote NAME        git remote (default: prstack.remote, origin, or first remote)
+  --prefix PFX         branch prefix (default: prstack.prefix, or current branch)
+  --draft              new PRs as draft [default]
+  --no-draft           new PRs as ready
+  --strip-change-id    strip Change-Id trailers from pushed commits
   --no-strip-change-id keep Change-Id trailers on pushed commits
-  --github-stack      maintain unmerged PRs in a GitHub PR stack [default]
-  --no-github-stack   disable GitHub PR stacks (unstack on sync)
-  --dry-run           show actions without making changes
-  -v                  verbose output
+  --github-stack       maintain unmerged PRs in a GitHub PR stack [default]
+  --no-github-stack    disable GitHub PR stacks (unstack on sync)
+  --dry-run            show actions without making changes
+  -v                   verbose output
+
+git config (checked between flags and defaults; --worktree/--local/--global):
+  prstack.base                 upstream base branch (e.g. git config prstack.base tailscale)
+  prstack.remote               git remote name
+  prstack.prefix               branch prefix override
+  prstack.draft                new PRs as draft (true/false)
+  prstack.push.strip-commit-id strip Change-Id trailers from pushed commits (true/false)
+  prstack.github-stack         maintain native GitHub PR stacks (true/false)
 
 commits are matched to PRs across rebases by (in order):
   1. Change-Id trailer (exact)
@@ -246,6 +256,9 @@ func main() {
 	}
 
 	if err := fs.Parse(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		os.Exit(2)
 	}
 	recordSeen()
@@ -260,27 +273,25 @@ func main() {
 	cmdArgs := args[1:]
 
 	// Accept flags after the command too: `prstack sync --dry-run`.
-	// flag.Parse stops at the first positional, so re-parse the remainder
-	// and drop any flag-looking tokens from the positional args.
-	if err := fs.Parse(cmdArgs); err == nil {
-		recordSeen()
-		cmdArgs = fs.Args()
-		filtered := cmdArgs[:0]
-		for _, a := range cmdArgs {
-			if strings.HasPrefix(a, "-") {
-				continue
-			}
-			filtered = append(filtered, a)
+	// flag.Parse stops at the first positional, so re-parse the remainder.
+	if err := fs.Parse(cmdArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
 		}
-		cmdArgs = filtered
+		os.Exit(2)
 	}
+	recordSeen()
+	cmdArgs = fs.Args()
 
 	// Draft: --no-draft wins over --draft; git config applies unless a
-	// flag was explicit.  (--draft is the default, so only --no-draft
-	// is truly explicit.)
+	// flag was explicit.
 	var draft *bool
 	if *noDraft {
-		draft = new(bool) // false
+		v := false
+		draft = &v
+	} else if seenFlags["draft"] {
+		v := *draftFlag
+		draft = &v
 	}
 	var stripChangeID *bool
 	if *noStripFlag {
@@ -308,7 +319,6 @@ func main() {
 		StripChangeID: stripChangeID,
 		GitHubStack:   githubStack,
 	}
-	_ = *draftFlag // kept for usage; default handled by the library
 
 	stack, err := prstack.Load(opts)
 	if err != nil {

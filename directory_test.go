@@ -84,6 +84,8 @@ func (f directoryFixture) writePRs(t *testing.T) {
 
 func installDirectoryCommands(t *testing.T) {
 	t.Helper()
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
